@@ -1,0 +1,9 @@
+fastapi>=0.135.0
+uvicorn>=0.40.0
+python-multipart>=0.0.20
+yt-dlp>=2026.11.0
+imageio-ffmpeg>=0.8.0
+openai-whisper>=20250625
+numpy>=2.4,<2.5
+opencv-python>=4.10.0
+scipy>=1.14.0

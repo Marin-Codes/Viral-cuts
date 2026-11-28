@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ViralCuts — AI Stream & YouTube 9:16 Clipper</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-badge">9:16</span>
+      <div>
+        <h1>ViralCuts</h1>
+        <p>Auto-detect 10+ viral shorts from live streams &amp; YouTube videos</p>
+      </div>
+    </div>
+
+    <form id="url-form" class="link-bar">
+      <input
+        id="url-input"
+        type="text"
+        placeholder="Paste YouTube video or Live Stream URL (e.g. https://www.youtube.com/watch?v=...)"
+        autocomplete="off"
+      />
+      <label class="ctrl" title="Minimum number of viral clips to extract">
+        <span>Clips</span>
+        <input id="clip-count" type="number" min="10" max="20" value="10" />
+      </label>
+      <label class="ctrl" title="Seconds captured when link is an active live stream">
+        <span>Live Cap</span>
+        <select id="live-seconds">
+          <option value="180">3 min</option>
+          <option value="240" selected>4 min</option>
+          <option value="420">7 min</option>
+          <option value="600">10 min</option>
+        </select>
+      </label>
+      <label class="ctrl" title="Vertical framing mode">
+        <span>Framing</span>
+        <select id="crop-mode">
+          <option value="smart" selected>Smart Focus</option>
+          <option value="center">Center 9:16</option>
+          <option value="blur_fit">Blur Fit</option>
+        </select>
+      </label>
+      <label class="ctrl" title="Whisper speech model">
+        <span>ASR</span>
+        <select id="whisper-model">
+          <option value="tiny" selected>Whisper Tiny</option>
+          <option value="base">Whisper Base</option>
+        </select>
+      </label>
+      <button id="analyze-btn" type="submit" class="btn-primary">Clip Viral Shorts</button>
+    </form>
+
+    <div class="alt-actions">
+      <label class="btn-secondary upload-btn">
+        Upload Video
+        <input id="upload-input" type="file" accept=".mp4,.mov,.mkv,.webm,.m4v,.avi" hidden />
+      </label>
+      <button id="demo-btn" type="button" class="btn-secondary">Try Demo Stream</button>
+      <select id="recent-jobs" class="recent-select" title="Load previous job">
+        <option value="">Recent Jobs...</option>
+      </select>
+    </div>
+  </header>
+
+  <section id="progress-banner" class="progress-banner hidden">
+    <div class="progress-head">
+      <span id="progress-stage">Starting analysis...</span>
+      <span id="progress-pct">0%</span>
+    </div>
+    <div class="progress-track">
+      <div id="progress-fill" class="progress-fill"></div>
+    </div>
+    <p id="error-box" class="error-box hidden"></p>
+  </section>
+
+  <main id="empty-state" class="empty-state">
+    <div class="empty-card">
+      <h2>Turn Long Streams &amp; Videos into 10+ Viral Vertical Shorts</h2>
+      <p>
+        Paste any YouTube video or live stream link (or upload a file / run the demo stream).
+        ViralCuts scores vocal excitement, hook phrases, speech pacing, and visual motion to
+        extract at least 10 ranked <strong>9:16 vertical</strong> shorts with editable auto-captions.
+      </p>
+      <div class="feature-pills">
+        <span>10+ Ranked Viral Clips</span>
+        <span>Live Stream Bounded Capture</span>
+        <span>9:16 Smart Framing</span>
+        <span>Live Caption Editing Section</span>
+        <span>1080x1920 Burned-In Export</span>
+      </div>
+    </div>
+  </main>
+
+  <main id="studio" class="studio hidden">
+    <!-- LEFT: 10+ Ranked Viral Clips -->
+    <aside class="panel clips-panel">
+      <div class="panel-header">
+        <div>
+          <h2 id="source-title">Detected Clips</h2>
+          <p id="source-meta" class="muted"></p>
+        </div>
+        <button id="export-all-btn" class="btn-accent" type="button">Export All 1080p</button>
+      </div>
+      <div id="clips-list" class="clips-list"></div>
+    </aside>
+
+    <!-- CENTER: Vertical 9:16 Video Player + Live Synced Captions -->
+    <section class="panel player-panel">
+      <div class="panel-header">
+        <div>
+          <h2 id="active-clip-title">Select a clip</h2>
+          <div id="active-clip-reasons" class="reasons-row"></div>
+        </div>
+        <div id="active-score-badge" class="score-badge">--</div>
+      </div>
+
+      <div class="stage-wrap">
+        <div class="phone-frame">
+          <video id="clip-video" controls playsinline></video>
+          <div id="live-caption-overlay" class="caption-overlay pos-bottom preset-viral_bold"></div>
+        </div>
+      </div>
+
+      <div class="trim-bar">
+        <label>Start (s) <input id="trim-start" type="number" step="0.1" min="0" /></label>
+        <label>End (s) <input id="trim-end" type="number" step="0.1" min="1" /></label>
+        <label>Framing
+          <select id="clip-crop-mode">
+            <option value="smart">Smart Focus</option>
+            <option value="center">Center 9:16</option>
+            <option value="blur_fit">Blur Fit</option>
+          </select>
+        </label>
+        <button id="apply-trim-btn" class="btn-secondary" type="button">Apply Trim / Crop</button>
+      </div>
+    </section>
+
+    <!-- RIGHT: Caption Editing Section -->
+    <aside class="panel caption-panel">
+      <div class="panel-header">
+        <div>
+          <h2>Caption Editing Section</h2>
+          <p class="muted">Edit auto-detected timestamps, text &amp; burn-in style</p>
+        </div>
+        <span id="save-status" class="save-status">Synced</span>
+      </div>
+
+      <div class="style-grid">
+        <label>Preset
+          <select id="cap-preset">
+            <option value="viral_bold">Viral Bold</option>
+            <option value="clean_minimal">Clean Minimal</option>
+            <option value="boxed_neon">Boxed Neon</option>
+          </select>
+        </label>
+        <label>Position
+          <select id="cap-position">
+            <option value="bottom">Bottom</option>
+            <option value="middle">Middle</option>
+            <option value="top">Top</option>
+          </select>
+        </label>
+        <label>Size (<span id="cap-size-val">68</span>px)
+          <input id="cap-size" type="range" min="40" max="96" value="68" />
+        </label>
+        <label>Highlight
+          <input id="cap-highlight" type="color" value="#FFD426" />
+        </label>
+        <label class="checkbox-ctrl">
+          <input id="cap-uppercase" type="checkbox" checked />
+          ALL CAPS
+        </label>
+      </div>
+
+      <div class="cue-toolbar">
+        <button id="add-cue-btn" class="btn-secondary" type="button">+ Add Cue at Playhead</button>
+        <button id="save-captions-btn" class="btn-secondary" type="button">Save Captions</button>
+      </div>
+
+      <div id="cue-list" class="cue-list"></div>
+
+      <div class="export-footer">
+        <button id="export-clip-btn" class="btn-primary full-width" type="button">
+          Export 1080p Vertical MP4 (Burned Captions)
+        </button>
+        <a id="download-srt-link" class="btn-secondary full-width center-text" href="#" download>
+          Download .SRT Subtitles
+        </a>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
