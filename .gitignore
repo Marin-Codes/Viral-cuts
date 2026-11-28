@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+jobs/
+*.mp4
+*.wav
+*.ass
+*.srt
