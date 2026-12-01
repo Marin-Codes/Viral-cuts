@@ -7,29 +7,73 @@ import os
 import re
 import shutil
 import subprocess
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-import cv2
-import imageio_ffmpeg
 import yt_dlp
 
+try:
+    import cv2
+except ImportError:  # Cloud serverless builds omit heavy OpenCV binaries
+    cv2 = None
 
-def ensure_ffmpeg() -> str:
-    """Resolve ffmpeg binary and ensure its folder is on PATH for Whisper and yt-dlp."""
+try:
+    import imageio_ffmpeg
+except ImportError:  # Cloud serverless builds omit bundled FFmpeg
+    imageio_ffmpeg = None
+
+
+def ensure_ffmpeg() -> Optional[str]:
+    """Resolve ffmpeg binary if installed locally and prepend its folder to PATH."""
     venv_ffmpeg = Path(os.sys.executable).resolve().parent / "ffmpeg.exe"
     if venv_ffmpeg.exists():
-        ffmpeg_path = str(venv_ffmpeg)
+        ffmpeg_path: Optional[str] = str(venv_ffmpeg)
     else:
         found = shutil.which("ffmpeg")
-        ffmpeg_path = found if found else imageio_ffmpeg.get_ffmpeg_exe()
+        if found:
+            ffmpeg_path = found
+        elif imageio_ffmpeg is not None:
+            try:
+                ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
+            except Exception:
+                ffmpeg_path = None
+        else:
+            ffmpeg_path = None
 
-    ff_dir = str(Path(ffmpeg_path).resolve().parent)
-    if ff_dir not in os.environ.get("PATH", ""):
-        os.environ["PATH"] = ff_dir + os.pathsep + os.environ.get("PATH", "")
+    if ffmpeg_path:
+        ff_dir = str(Path(ffmpeg_path).resolve().parent)
+        if ff_dir not in os.environ.get("PATH", ""):
+            os.environ["PATH"] = ff_dir + os.pathsep + os.environ.get("PATH", "")
     return ffmpeg_path
+
+
+def has_local_media_tools() -> bool:
+    """Return True when both FFmpeg and OpenCV are available on the host."""
+    return ensure_ffmpeg() is not None and cv2 is not None
+
+
+def extract_youtube_id(url: str) -> str:
+    """Extract 11-character YouTube video ID from watch/live/shorts/youtu.be URLs."""
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+        host = parsed.netloc.lower()
+        if "youtu.be" in host:
+            vid = parsed.path.strip("/").split("/")[0]
+            return vid if re.fullmatch(r"[A-Za-z0-9_-]{11}", vid or "") else ""
+        if "youtube.com" in host or "youtube-nocookie.com" in host:
+            qs = urllib.parse.parse_qs(parsed.query)
+            if "v" in qs and re.fullmatch(r"[A-Za-z0-9_-]{11}", qs["v"][0]):
+                return qs["v"][0]
+            parts = [p for p in parsed.path.strip("/").split("/") if p]
+            if len(parts) >= 2 and parts[0] in ("live", "shorts", "embed", "v"):
+                if re.fullmatch(r"[A-Za-z0-9_-]{11}", parts[1]):
+                    return parts[1]
+    except Exception:
+        pass
+    return ""
 
 
 @dataclass
@@ -50,6 +94,8 @@ class VideoInfo:
 def probe_video(path: str, title: Optional[str] = None) -> VideoInfo:
     """Inspect a local video file using OpenCV and ffmpeg stderr metadata."""
     ffmpeg = ensure_ffmpeg()
+    if cv2 is None or not ffmpeg:
+        raise RuntimeError("Local video probing requires OpenCV and FFmpeg.")
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Video file not found: {path}")
@@ -102,13 +148,16 @@ def probe_video(path: str, title: Optional[str] = None) -> VideoInfo:
 def inspect_url(url: str) -> dict:
     """Fetch video/live-stream metadata via yt-dlp without downloading media."""
     ffmpeg = ensure_ffmpeg()
-    ydl_opts = {
+    ydl_opts: dict = {
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
-        "ffmpeg_location": ffmpeg,
+        "socket_timeout": 12,
+        "extractor_retries": 1,
     }
+    if ffmpeg:
+        ydl_opts["ffmpeg_location"] = ffmpeg
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
     if "entries" in info and info["entries"]:
@@ -122,35 +171,155 @@ def inspect_url(url: str) -> dict:
         "uploader": info.get("uploader") or info.get("channel") or "",
         "thumbnail": info.get("thumbnail") or "",
         "webpage_url": info.get("webpage_url") or url,
+        "heatmap": info.get("heatmap") or [],
+        "chapters": info.get("chapters") or [],
         "raw": info,
     }
 
 
-def _extract_yt_subtitles(info: dict) -> list[dict]:
-    """Extract subtitle cues from yt-dlp info if English manual/auto JSON3 captions exist."""
+def _parse_json3_words(json3_url: str) -> tuple[list[dict], list[dict]]:
+    """Fetch YouTube JSON3 captions and return (cue_list, word_list)."""
+    req = urllib.request.Request(json3_url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+
+    cues: list[dict] = []
+    words: list[dict] = []
+    for ev in payload.get("events", []):
+        segs = ev.get("segs") or []
+        t0 = (ev.get("tStartMs") or 0) / 1000.0
+        dur = (ev.get("dDurationMs") or 1800) / 1000.0
+        text = "".join(s.get("utf8", "") for s in segs).replace("\n", " ").strip()
+        if not text:
+            continue
+        cues.append({"start": t0, "end": t0 + dur, "text": text})
+
+        ev_words = []
+        for s in segs:
+            tok = (s.get("utf8") or "").replace("\n", " ").strip()
+            if not tok:
+                continue
+            off = (s.get("tOffsetMs") or 0) / 1000.0
+            for sub in tok.split():
+                ev_words.append({"start": t0 + off, "word": sub})
+        for idx, item in enumerate(ev_words):
+            ws = item["start"]
+            we = ev_words[idx + 1]["start"] if idx + 1 < len(ev_words) else t0 + dur
+            words.append({"start": round(ws, 3), "end": round(max(ws + 0.12, we), 3), "word": item["word"]})
+    return cues, words
+
+
+def _extract_yt_subtitles(info: dict) -> tuple[list[dict], list[dict]]:
+    """Extract subtitle cues & word-level timing from yt-dlp info if English JSON3 exists."""
     for bucket in (info.get("subtitles") or {}, info.get("automatic_captions") or {}):
-        for lang in ("en", "en-US", "en-orig"):
+        for lang in ("en", "en-US", "en-orig", "en-GB"):
             tracks = bucket.get(lang) or []
             json3 = next((t for t in tracks if t.get("ext") == "json3" and t.get("url")), None)
             if not json3:
                 continue
             try:
-                with urllib.request.urlopen(json3["url"], timeout=12) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                cues = []
-                for ev in payload.get("events", []):
-                    segs = ev.get("segs") or []
-                    text = "".join(s.get("utf8", "") for s in segs).replace("\n", " ").strip()
-                    if not text:
-                        continue
-                    start = (ev.get("tStartMs") or 0) / 1000.0
-                    dur = (ev.get("dDurationMs") or 1800) / 1000.0
-                    cues.append({"start": start, "end": start + dur, "text": text})
+                cues, words = _parse_json3_words(json3["url"])
                 if cues:
-                    return cues
+                    return cues, words
             except Exception:
-                return []
-    return []
+                return [], []
+    return [], []
+
+
+def _youtube_oembed_and_page(url: str, video_id: str) -> dict:
+    """Fallback metadata & caption extractor when yt-dlp hits a cloud IP block."""
+    title = f"YouTube Video ({video_id})"
+    uploader = ""
+    thumbnail = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+    duration = 0.0
+    is_live = "/live/" in url.lower()
+    word_subs: list[dict] = []
+
+    try:
+        oembed_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(url, safe='')}&format=json"
+        req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            oe = json.loads(resp.read().decode("utf-8"))
+        title = oe.get("title") or title
+        uploader = oe.get("author_name") or ""
+        thumbnail = oe.get("thumbnail_url") or thumbnail
+    except Exception:
+        pass
+
+    try:
+        watch_url = f"https://www.youtube.com/watch?v={video_id}&hl=en"
+        req = urllib.request.Request(
+            watch_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        )
+        with urllib.request.urlopen(req, timeout=7) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        len_m = re.search(r'"lengthSeconds":"(\d+)"', html)
+        if len_m:
+            duration = float(int(len_m.group(1)))
+        if '"isLiveNow":true' in html or '"isLive":true' in html:
+            is_live = True
+        cap_m = re.search(r'"captionTracks":(\[.*?\])', html)
+        if cap_m:
+            tracks = json.loads(cap_m.group(1))
+            en_track = next(
+                (t for t in tracks if str(t.get("languageCode", "")).startswith("en") and t.get("baseUrl")),
+                tracks[0] if tracks else None,
+            )
+            if en_track and en_track.get("baseUrl"):
+                base_u = en_track["baseUrl"].replace("\\u0026", "&")
+                _, word_subs = _parse_json3_words(f"{base_u}&fmt=json3")
+    except Exception:
+        pass
+
+    return {
+        "id": video_id,
+        "title": title,
+        "duration": duration,
+        "is_live": is_live,
+        "uploader": uploader,
+        "thumbnail": thumbnail,
+        "webpage_url": url,
+        "heatmap": [],
+        "chapters": [],
+        "word_subs": word_subs,
+        "cues": [],
+        "direct_stream_url": "",
+        "youtube_id": video_id,
+    }
+
+
+def inspect_url_cloud(url: str) -> dict:
+    """Lightweight link analyzer for serverless deployments (no video file download)."""
+    yt_id = extract_youtube_id(url)
+    try:
+        meta = inspect_url(url)
+        raw = meta["raw"]
+        cues, word_subs = _extract_yt_subtitles(raw)
+        direct_url = ""
+        for f in reversed(raw.get("formats") or []):
+            if f.get("ext") == "mp4" and f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none"):
+                direct_url = f.get("url") or ""
+                break
+        return {
+            "id": meta["id"] or yt_id,
+            "youtube_id": yt_id or (meta["id"] if len(meta.get("id", "")) == 11 else ""),
+            "title": meta["title"],
+            "duration": meta["duration"],
+            "is_live": meta["is_live"],
+            "uploader": meta["uploader"],
+            "thumbnail": meta["thumbnail"],
+            "webpage_url": meta["webpage_url"],
+            "heatmap": meta["heatmap"],
+            "chapters": meta["chapters"],
+            "cues": cues,
+            "word_subs": word_subs,
+            "direct_stream_url": direct_url,
+        }
+    except Exception as exc:
+        if yt_id:
+            return _youtube_oembed_and_page(url, yt_id)
+        raise RuntimeError(f"Could not analyze link: {exc}") from exc
 
 
 def download_media(
@@ -160,11 +329,13 @@ def download_media(
     max_height: int = 1080,
     progress_cb: Optional[Callable[[str, float], None]] = None,
 ) -> tuple[VideoInfo, list[dict]]:
-    """Download a YouTube video or bounded window (max 2 min) of a live stream to MP4.
+    """Download a YouTube video or bounded window (30s to 2 min) of a live stream to MP4.
 
     Returns (VideoInfo, pre_extracted_subtitles).
     """
     ffmpeg = ensure_ffmpeg()
+    if not ffmpeg or cv2 is None:
+        raise RuntimeError("Local media downloading requires FFmpeg and OpenCV.")
     live_seconds = min(120, max(30, int(live_seconds)))
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -176,11 +347,11 @@ def download_media(
     meta = inspect_url(url)
     raw = meta["raw"]
     is_live = meta["is_live"]
-    pre_subs = _extract_yt_subtitles(raw)
+    pre_subs, _ = _extract_yt_subtitles(raw)
 
     if is_live:
         if progress_cb:
-            progress_cb(f"Capturing {live_seconds}s (2 min cap) from live stream...", 0.12)
+            progress_cb(f"Capturing {live_seconds}s from live stream...", 0.12)
         stream_url = raw.get("manifest_url") or raw.get("url")
         if not stream_url:
             formats = [f for f in (raw.get("formats") or []) if f.get("url")]
@@ -294,11 +465,12 @@ def generate_demo_video(out_path: str | Path, duration: int = 120) -> VideoInfo:
     import numpy as np
 
     ffmpeg = ensure_ffmpeg()
+    if not ffmpeg or cv2 is None:
+        raise RuntimeError("Synthetic MP4 demo generation requires FFmpeg and OpenCV.")
     out_file = Path(out_path)
     out_file.parent.mkdir(parents=True, exist_ok=True)
     wav_file = out_file.with_suffix(".wav")
 
-    # Build spoken audio track using offline Windows SAPI via pyttsx3 if available, else tones.
     lines = [
         (4, "Wait, nobody tells you the biggest mistake creators make when editing live streams."),
         (24, "Watch what happens when we cut the dead air and boost the hook in the first two seconds!"),
@@ -362,7 +534,6 @@ def generate_demo_video(out_path: str | Path, duration: int = 120) -> VideoInfo:
             mask = (t >= start_s) & (t <= start_s + 7.5)
             audio[mask] += 0.35 * np.sin(2 * np.pi * 240 * t[mask]) * (0.5 + 0.5 * np.sin(8 * t[mask]))
 
-    # Write 16-bit PCM WAV
     import wave
 
     pcm = np.clip(audio * 32767.0, -32768, 32767).astype(np.int16)
@@ -372,7 +543,6 @@ def generate_demo_video(out_path: str | Path, duration: int = 120) -> VideoInfo:
         wf.setframerate(sr)
         wf.writeframes(pcm.tobytes())
 
-    # Render lightweight 854x480 @ 10fps video track with moving speaker & energy visuals via OpenCV, muxed with ffmpeg.
     raw_mp4 = out_file.with_suffix(".raw.mp4")
     fps = 10
     w, h = 854, 480
@@ -383,7 +553,6 @@ def generate_demo_video(out_path: str | Path, duration: int = 120) -> VideoInfo:
         frame = np.zeros((h, w, 3), dtype=np.uint8)
         frame[:, :] = (24 + int(20 * np.sin(sec * 0.3)), 20, 42)
 
-        # Moving speaker avatar so smart motion/subject crop has dynamic signal
         cx = int(w * (0.5 + 0.18 * np.sin(sec * 0.25)))
         cy = 215
         cv2.circle(frame, (cx, cy), 72, (215, 185, 165), -1)

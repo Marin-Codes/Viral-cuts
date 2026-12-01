@@ -1,9 +1,11 @@
-"""FastAPI backend for ViralCuts: link ingestion, viral clip detection, caption editing, and 9:16 export."""
+"""FastAPI backend for ViralCuts: supports both local FFmpeg+Whisper studio and Vercel serverless."""
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import tempfile
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -13,21 +15,40 @@ from typing import Literal, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from media_ingest import VideoInfo, download_media, generate_demo_video, probe_video
-from video_renderer import CaptionStyle, render_clip, write_srt
-from viral_detector import CaptionCue, ViralClip, detect_viral_clips
+from media_ingest import (
+    VideoInfo,
+    download_media,
+    generate_demo_video,
+    has_local_media_tools,
+    inspect_url_cloud,
+    probe_video,
+)
+from video_renderer import CaptionStyle, format_srt_text, render_clip, write_srt
+from viral_detector import (
+    CaptionCue,
+    ViralClip,
+    detect_viral_clips,
+    detect_viral_clips_cloud,
+    has_whisper_stack,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
-JOBS_DIR = BASE_DIR / "jobs"
 STATIC_DIR = BASE_DIR / "static"
-JOBS_DIR.mkdir(parents=True, exist_ok=True)
-STATIC_DIR.mkdir(parents=True, exist_ok=True)
+IS_SERVERLESS = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+HAS_LOCAL_MEDIA = has_local_media_tools() and has_whisper_stack() and not IS_SERVERLESS
 
-app = FastAPI(title="ViralCuts Studio", version="1.0.0")
+JOBS_DIR = (Path(tempfile.gettempdir()) / "viralcuts_jobs") if IS_SERVERLESS else (BASE_DIR / "jobs")
+try:
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+except Exception:
+    JOBS_DIR = Path(tempfile.gettempdir()) / "viralcuts_jobs"
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="ViralCuts Studio", version="1.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -59,7 +80,7 @@ class CaptionStylePayload(BaseModel):
     preset: Literal["viral_bold", "clean_minimal", "boxed_neon"] = "viral_bold"
     font_size: int = Field(default=68, ge=34, le=110)
     primary_color: str = "#FFFFFF"
-    highlight_color: str = "#FFD426"
+    highlight_color: str = "#FFE59A"
     position: Literal["bottom", "middle", "top"] = "bottom"
     uppercase: bool = True
 
@@ -75,13 +96,23 @@ class TrimClipRequest(BaseModel):
     crop_mode: Literal["smart", "center", "blur_fit"] = "smart"
 
 
+class StatelessSrtRequest(BaseModel):
+    clip_id: str = "clip-01"
+    captions: list[CaptionCuePayload]
+
+
 def _save_job(job: dict) -> None:
-    job_path = JOBS_DIR / job["job_id"] / "job.json"
-    job_path.parent.mkdir(parents=True, exist_ok=True)
-    job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+    try:
+        job_path = JOBS_DIR / job["job_id"] / "job.json"
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def _load_existing_jobs() -> None:
+    if IS_SERVERLESS:
+        return
     for p in JOBS_DIR.glob("*/job.json"):
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
@@ -137,11 +168,13 @@ def _dict_to_clip(d: dict) -> ViralClip:
         preview_url=d.get("preview_url", ""),
         export_url=d.get("export_url", ""),
         exported=d.get("exported", False),
+        source_type=d.get("source_type", "mp4"),
+        youtube_id=d.get("youtube_id", ""),
     )
 
 
 def _dict_to_video(d: dict) -> VideoInfo:
-    return VideoInfo(**d)
+    return VideoInfo(**{k: v for k, v in d.items() if k in VideoInfo.__dataclass_fields__})
 
 
 def _dict_to_style(d: Optional[dict]) -> CaptionStyle:
@@ -214,7 +247,7 @@ def _process_job(
             clip.preview_url = f"/api/jobs/{job_id}/clips/{clip.clip_id}/preview.mp4"
             clip.export_url = f"/api/jobs/{job_id}/clips/{clip.clip_id}/download"
             cd = asdict(clip)
-            cd["style"] = asdict(CaptionStyle())
+            cd["style"] = asdict(CaptionStyle(highlight_color="#FFE59A"))
             clip_dicts.append(cd)
 
         with _JOB_LOCK:
@@ -250,9 +283,128 @@ def _create_job_record(title: str, source_url: str = "") -> str:
     return job_id
 
 
+def _build_cloud_url_job(url: str, target_clips: int, live_seconds: int, crop_mode: str) -> dict:
+    meta = inspect_url_cloud(url)
+    clips = detect_viral_clips_cloud(meta, target_clips=target_clips, crop_mode=crop_mode, live_seconds=live_seconds)
+    job_id = uuid.uuid4().hex[:10]
+    default_style = asdict(CaptionStyle(highlight_color="#FFE59A"))
+    clip_dicts = []
+    for c in clips:
+        cd = asdict(c)
+        cd["style"] = dict(default_style)
+        clip_dicts.append(cd)
+    job = {
+        "job_id": job_id,
+        "status": "ready",
+        "stage": f"Ready — {len(clip_dicts)} viral 9:16 clips extracted",
+        "progress": 1.0,
+        "error": None,
+        "source_url": url,
+        "cloud_mode": True,
+        "video": {
+            "path": "",
+            "title": meta["title"],
+            "duration": float(meta.get("duration") or (live_seconds if meta.get("is_live") else 180.0)),
+            "needs_duration_sync": float(meta.get("duration") or 0.0) <= 0.0 and not meta.get("is_live"),
+            "width": 1280,
+            "height": 720,
+            "fps": 30.0,
+            "has_audio": True,
+            "is_live": bool(meta.get("is_live")),
+            "uploader": meta.get("uploader", ""),
+            "source_url": meta.get("webpage_url", url),
+            "thumbnail": meta.get("thumbnail", ""),
+            "youtube_id": meta.get("youtube_id", ""),
+        },
+        "clips": clip_dicts,
+    }
+    with _JOB_LOCK:
+        _JOBS[job_id] = job
+        _save_job(job)
+    return job
+
+
+def _build_cloud_demo_job(target_clips: int, crop_mode: str) -> dict:
+    demo_lines = [
+        (3.0, "Wait, nobody tells you the biggest mistake creators make when editing live streams!"),
+        (14.5, "Watch what happens when we cut the dead air in the first two seconds!"),
+        (26.0, "Here is the exact three step secret that took this channel to one million views."),
+        (38.0, "Stop scrolling right now! Why do most clips lose viewers before five seconds?"),
+        (50.0, "Actually, the truth is insane: audio energy spikes predict viral retention!"),
+        (62.0, "First, always anchor the speaker dead center in vertical nine by sixteen format."),
+        (74.0, "Second, never skip dynamic word captions because eighty percent watch on mute!"),
+        (86.0, "Wait until you see this crazy live reaction, literally everyone in chat lost it!"),
+        (98.0, "How do you export ten high quality shorts in under one minute? Watch this."),
+        (110.0, "This is the fastest workflow for turning any stream into ten viral vertical clips!"),
+    ]
+    word_subs = []
+    for start_s, line in demo_lines:
+        toks = line.split()
+        step = 7.5 / max(1, len(toks))
+        for i, tok in enumerate(toks):
+            word_subs.append({"start": round(start_s + i * step, 2), "end": round(start_s + (i + 1) * step, 2), "word": tok})
+
+    meta = {
+        "title": "Demo Creator Live Stream (Cloud Studio)",
+        "duration": 120.0,
+        "is_live": True,
+        "uploader": "ViralCuts Demo",
+        "webpage_url": "",
+        "thumbnail": "",
+        "youtube_id": "",
+        "direct_stream_url": "",
+        "heatmap": [{"start_time": s, "end_time": s + 9.0, "value": 0.92 - i * 0.03} for i, (s, _) in enumerate(demo_lines)],
+        "chapters": [],
+        "word_subs": word_subs,
+    }
+    clips = detect_viral_clips_cloud(meta, target_clips=max(10, target_clips), crop_mode=crop_mode, live_seconds=120)
+    job_id = uuid.uuid4().hex[:10]
+    default_style = asdict(CaptionStyle(highlight_color="#FFE59A"))
+    clip_dicts = []
+    for c in clips:
+        cd = asdict(c)
+        cd["source_type"] = "browser_demo"
+        cd["style"] = dict(default_style)
+        clip_dicts.append(cd)
+    job = {
+        "job_id": job_id,
+        "status": "ready",
+        "stage": f"Ready — {len(clip_dicts)} demo 9:16 clips extracted",
+        "progress": 1.0,
+        "error": None,
+        "source_url": "",
+        "cloud_mode": True,
+        "video": {
+            "path": "",
+            "title": meta["title"],
+            "duration": 120.0,
+            "width": 1280,
+            "height": 720,
+            "fps": 30.0,
+            "has_audio": True,
+            "is_live": True,
+            "uploader": "ViralCuts Demo",
+            "source_url": "",
+            "thumbnail": "",
+            "youtube_id": "",
+        },
+        "clips": clip_dicts,
+    }
+    with _JOB_LOCK:
+        _JOBS[job_id] = job
+        _save_job(job)
+    return job
+
+
 @app.get("/api/health")
 def health() -> dict:
-    return {"ok": True}
+    return {
+        "ok": True,
+        "serverless": IS_SERVERLESS,
+        "local_media": HAS_LOCAL_MEDIA,
+        "whisper": has_whisper_stack(),
+        "ffmpeg": has_local_media_tools(),
+    }
 
 
 @app.get("/api/jobs")
@@ -279,6 +431,13 @@ def create_url_job(req: CreateUrlJobRequest) -> dict:
         url = "https://" + url
     if not (url.startswith("http://") or url.startswith("https://")):
         raise HTTPException(status_code=400, detail="Please paste a valid http(s) YouTube or live stream URL.")
+
+    if not HAS_LOCAL_MEDIA:
+        try:
+            return _build_cloud_url_job(url, req.target_clips, req.live_seconds, req.crop_mode)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     job_id = _create_job_record("Analyzing link...", source_url=url)
     _EXECUTOR.submit(
         _process_job,
@@ -299,6 +458,8 @@ def create_demo_job(
     model_name: Literal["tiny", "base"] = "tiny",
     crop_mode: Literal["smart", "center", "blur_fit"] = "smart",
 ) -> dict:
+    if not HAS_LOCAL_MEDIA:
+        return _build_cloud_demo_job(target_clips, crop_mode)
     job_id = _create_job_record("Demo Creator Live Stream")
     _EXECUTOR.submit(
         _process_job,
@@ -318,6 +479,11 @@ async def create_upload_job(
     model_name: str = Form("tiny"),
     crop_mode: str = Form("smart"),
 ) -> dict:
+    if not HAS_LOCAL_MEDIA:
+        raise HTTPException(
+            status_code=400,
+            detail="Serverless cloud mode processes video uploads directly in your browser without uploading.",
+        )
     ext = Path(file.filename or "upload.mp4").suffix.lower() or ".mp4"
     if ext not in (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"):
         raise HTTPException(status_code=400, detail="Unsupported video format.")
@@ -353,21 +519,25 @@ def _find_clip_idx(job: dict, clip_id: str) -> int:
 
 @app.put("/api/jobs/{job_id}/clips/{clip_id}/captions")
 def update_clip_captions(job_id: str, clip_id: str, req: UpdateCaptionsRequest) -> dict:
+    cues = []
+    for i, cue in enumerate(req.captions, start=1):
+        if cue.end <= cue.start:
+            continue
+        cues.append(
+            {
+                "id": cue.id or f"cue-{i}",
+                "start": round(float(cue.start), 2),
+                "end": round(float(cue.end), 2),
+                "text": cue.text.strip(),
+            }
+        )
+    if not HAS_LOCAL_MEDIA and job_id not in _JOBS and not (JOBS_DIR / job_id / "job.json").exists():
+        # Stateless serverless fallback: acknowledge edited captions cleanly
+        return {"clip_id": clip_id, "captions": cues, "style": req.style.model_dump() if req.style else None}
+
     job = _get_job(job_id)
     with _JOB_LOCK:
         idx = _find_clip_idx(job, clip_id)
-        cues = []
-        for i, cue in enumerate(req.captions, start=1):
-            if cue.end <= cue.start:
-                continue
-            cues.append(
-                {
-                    "id": cue.id or f"cue-{i}",
-                    "start": round(float(cue.start), 2),
-                    "end": round(float(cue.end), 2),
-                    "text": cue.text.strip(),
-                }
-            )
         job["clips"][idx]["captions"] = cues
         if req.style is not None:
             job["clips"][idx]["style"] = req.style.model_dump()
@@ -378,11 +548,21 @@ def update_clip_captions(job_id: str, clip_id: str, req: UpdateCaptionsRequest) 
 
 @app.put("/api/jobs/{job_id}/clips/{clip_id}/trim")
 def trim_or_recrop_clip(job_id: str, clip_id: str, req: TrimClipRequest) -> dict:
-    job = _get_job(job_id)
     if req.end <= req.start + 1.0:
         raise HTTPException(status_code=400, detail="Clip duration must be at least 1 second.")
     if req.end - req.start > 120.0:
         raise HTTPException(status_code=400, detail="Clip duration cannot exceed 2 minutes (120s).")
+
+    if not HAS_LOCAL_MEDIA:
+        return {
+            "clip_id": clip_id,
+            "start": round(req.start, 2),
+            "end": round(req.end, 2),
+            "duration": round(req.end - req.start, 2),
+            "crop_mode": req.crop_mode,
+        }
+
+    job = _get_job(job_id)
     video = _dict_to_video(job["video"])
     with _JOB_LOCK:
         idx = _find_clip_idx(job, clip_id)
@@ -424,6 +604,11 @@ def _render_export_clip(job_id: str, clip_d: dict, video: VideoInfo) -> Path:
 
 @app.post("/api/jobs/{job_id}/clips/{clip_id}/export")
 def export_single_clip(job_id: str, clip_id: str) -> dict:
+    if not HAS_LOCAL_MEDIA:
+        raise HTTPException(
+            status_code=400,
+            detail="Server-side FFmpeg is disabled in cloud mode; use browser export or .SRT download.",
+        )
     job = _get_job(job_id)
     video = _dict_to_video(job["video"])
     with _JOB_LOCK:
@@ -439,6 +624,11 @@ def export_single_clip(job_id: str, clip_id: str) -> dict:
 
 @app.post("/api/jobs/{job_id}/export-all")
 def export_all_clips(job_id: str) -> dict:
+    if not HAS_LOCAL_MEDIA:
+        raise HTTPException(
+            status_code=400,
+            detail="Batch FFmpeg export requires local media mode; export individual clips in browser.",
+        )
     job = _get_job(job_id)
     video = _dict_to_video(job["video"])
     results = []
@@ -462,6 +652,8 @@ def stream_preview(job_id: str, clip_id: str) -> FileResponse:
 
 @app.get("/api/jobs/{job_id}/clips/{clip_id}/download")
 def download_exported_clip(job_id: str, clip_id: str) -> FileResponse:
+    if not HAS_LOCAL_MEDIA:
+        raise HTTPException(status_code=400, detail="Server MP4 download requires local media mode.")
     job = _get_job(job_id)
     idx = _find_clip_idx(job, clip_id)
     clip_d = job["clips"][idx]
@@ -480,13 +672,30 @@ def download_exported_clip(job_id: str, clip_id: str) -> FileResponse:
 
 
 @app.get("/api/jobs/{job_id}/clips/{clip_id}/captions.srt")
-def download_srt(job_id: str, clip_id: str) -> FileResponse:
+def download_srt(job_id: str, clip_id: str) -> Response:
     job = _get_job(job_id)
     idx = _find_clip_idx(job, clip_id)
     cues = [CaptionCue(**c) for c in job["clips"][idx].get("captions", [])]
+    if IS_SERVERLESS:
+        return Response(
+            content=format_srt_text(cues),
+            media_type="application/x-subrip",
+            headers={"Content-Disposition": f'attachment; filename="{clip_id}.srt"'},
+        )
     srt_path = JOBS_DIR / job_id / "exports" / f"{clip_id}.srt"
     write_srt(cues, srt_path)
     return FileResponse(srt_path, media_type="application/x-subrip", filename=f"{clip_id}.srt")
+
+
+@app.post("/api/export/srt")
+def export_stateless_srt(req: StatelessSrtRequest) -> Response:
+    """Stateless SRT export for cloud serverless mode (works even without /tmp job persistence)."""
+    cues = [CaptionCue(**c.model_dump()) for c in req.captions if c.end > c.start and c.text.strip()]
+    return Response(
+        content=format_srt_text(cues),
+        media_type="application/x-subrip",
+        headers={"Content-Disposition": f'attachment; filename="{req.clip_id}.srt"'},
+    )
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

@@ -1,0 +1,10 @@
+.venv/
+jobs/
+tests/
+__pycache__/
+*.pyc
+*.mp4
+*.wav
+*.ass
+*.srt
+eval.md

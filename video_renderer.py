@@ -59,8 +59,20 @@ def write_srt(cues: Iterable[CaptionCue], out_path: str | Path) -> Path:
         if not txt:
             continue
         lines.append(f"{idx}\n{_format_srt_time(cue.start)} --> {_format_srt_time(cue.end)}\n{txt}\n")
-    p.write_text("\n".join(lines), encoding="utf-8")
+    content = "\n".join(lines)
+    p.write_text(content, encoding="utf-8")
     return p
+
+
+def format_srt_text(cues: Iterable[CaptionCue]) -> str:
+    """Return SRT subtitle content as a string without touching disk."""
+    lines = []
+    for idx, cue in enumerate(cues, start=1):
+        txt = (cue.text or "").strip()
+        if not txt:
+            continue
+        lines.append(f"{idx}\n{_format_srt_time(cue.start)} --> {_format_srt_time(cue.end)}\n{txt}\n")
+    return "\n".join(lines)
 
 
 def _style_ass_line(text: str, style: CaptionStyle) -> str:
@@ -177,6 +189,8 @@ def render_clip(
 ) -> Path:
     """Render a vertical 9:16 MP4 clip, optionally burning edited ASS captions."""
     ffmpeg = ensure_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError("Server-side FFmpeg is unavailable in cloud serverless mode.")
     out_file = Path(out_path).resolve()
     out_file.parent.mkdir(parents=True, exist_ok=True)
 

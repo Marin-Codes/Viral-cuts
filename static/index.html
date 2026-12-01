@@ -142,11 +142,24 @@
       </div>
 
       <div class="stage-wrap">
-        <div class="phone-frame">
+        <div class="phone-frame" id="phone-frame">
           <div class="phone-notch" aria-hidden="true"></div>
+          <div id="yt-stage" class="yt-stage hidden">
+            <div id="yt-blur-bg" class="yt-blur-bg hidden"></div>
+            <div id="yt-iframe-wrap" class="yt-iframe-wrap">
+              <div id="yt-player"></div>
+            </div>
+          </div>
+          <canvas id="demo-canvas" class="demo-canvas hidden" width="540" height="960"></canvas>
           <video id="clip-video" controls playsinline></video>
           <div id="live-caption-overlay" class="caption-overlay pos-bottom preset-viral_bold"></div>
         </div>
+      </div>
+
+      <div id="cloud-transport" class="cloud-transport hidden">
+        <button id="cloud-play-btn" class="btn-secondary" type="button">Play</button>
+        <input id="cloud-seek" type="range" min="0" max="15" step="0.1" value="0" />
+        <span id="cloud-time" class="muted tabular">00:00 / 00:15</span>
       </div>
 
       <div class="trim-bar">
@@ -214,6 +227,7 @@
         <a id="download-srt-link" class="btn-secondary full-width center-text" href="#" download>
           Download .SRT
         </a>
+        <p id="export-note" class="muted center-text hidden"></p>
       </div>
     </aside>
   </main>
