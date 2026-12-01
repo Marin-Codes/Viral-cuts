@@ -62,6 +62,12 @@ def test_pipeline_components(tmp: Path) -> None:
 
     srt_file = vr.write_srt(sample_clip.captions, tmp / "test.srt")
     assert srt_file.exists() and "-->" in srt_file.read_text(encoding="utf-8")
+
+    # Verify minimum 30s live-cap stream still yields >= 10 clips cleanly
+    short_path = tmp / "demo_30s.mp4"
+    short_info = mi.generate_demo_video(short_path, duration=30)
+    short_clips = vd.detect_viral_clips(short_info, target_clips=10, model_name="tiny")
+    assert len(short_clips) >= 10, f"Expected >= 10 clips on 30s capture, got {len(short_clips)}"
     print("UNIT PIPELINE TESTS PASSED!")
 
 
@@ -106,12 +112,25 @@ def test_live_http_server(tmp: Path) -> None:
         with urllib.request.urlopen(f"{base}/", timeout=10) as resp:
             html = resp.read().decode("utf-8")
             assert "Caption Editing Section" in html and "ViralCuts" in html
+            assert 'value="30"' in html and 'value="120"' in html and "2 min" in html
 
         try:
             _http_json(f"{base}/api/jobs", method="POST", payload={"url": "not-a-url"})
             raise AssertionError("Expected HTTP 400 for invalid URL")
         except urllib.error.HTTPError as e:
             assert e.code == 400
+
+        # Verify live_seconds outside 30..120s is rejected (enforced 30s to 2 min live cap)
+        for bad_cap in (15, 300):
+            try:
+                _http_json(
+                    f"{base}/api/jobs",
+                    method="POST",
+                    payload={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "live_seconds": bad_cap},
+                )
+                raise AssertionError(f"Expected HTTP 422 for live_seconds={bad_cap}")
+            except urllib.error.HTTPError as e:
+                assert e.code == 422
 
         created = _http_json(f"{base}/api/jobs/demo?target_clips=10", method="POST")
         created_job_id = created["job_id"]
@@ -123,7 +142,9 @@ def test_live_http_server(tmp: Path) -> None:
                 break
             time.sleep(1.0)
         assert job and job["status"] == "ready", f"Job failed or timed out: {job}"
+        assert job["video"]["duration"] <= 121.0, f"Expected <= 2 min demo stream, got {job['video']['duration']}"
         assert len(job["clips"]) >= 10, f"Expected >= 10 clips from API, got {len(job['clips'])}"
+        assert all(c["duration"] <= 120.0 for c in job["clips"])
 
         first_clip = job["clips"][0]
         clip_id = first_clip["clip_id"]

@@ -180,7 +180,7 @@ def render_clip(
     out_file = Path(out_path).resolve()
     out_file.parent.mkdir(parents=True, exist_ok=True)
 
-    duration = max(1.0, float(clip.end) - float(clip.start))
+    duration = max(1.0, min(120.0, float(clip.end) - float(clip.start)))
     vf = build_vertical_vf(clip.crop_mode, clip.face_center_x, width, height)
 
     ass_file: Path | None = None

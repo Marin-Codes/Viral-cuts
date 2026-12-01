@@ -43,7 +43,7 @@ _JOBS: dict[str, dict] = {}
 class CreateUrlJobRequest(BaseModel):
     url: str
     target_clips: int = Field(default=10, ge=10, le=25)
-    live_seconds: int = Field(default=240, ge=60, le=1200)
+    live_seconds: int = Field(default=120, ge=30, le=120)
     model_name: Literal["tiny", "base"] = "tiny"
     crop_mode: Literal["smart", "center", "blur_fit"] = "smart"
 
@@ -156,7 +156,7 @@ def _process_job(
     url: str = "",
     local_path: str = "",
     target_clips: int = 10,
-    live_seconds: int = 240,
+    live_seconds: int = 120,
     model_name: str = "tiny",
     crop_mode: str = "smart",
 ) -> None:
@@ -169,12 +169,12 @@ def _process_job(
             video, pre_subs = download_media(
                 url,
                 job_dir,
-                live_seconds=live_seconds,
+                live_seconds=min(120, max(30, int(live_seconds))),
                 progress_cb=lambda msg, p: _update_progress(job_id, msg, p),
             )
         elif mode == "demo":
-            _update_progress(job_id, "Generating demo live stream sample...", 0.14)
-            video = generate_demo_video(job_dir / "source.mp4", duration=200)
+            _update_progress(job_id, "Generating 2 min demo live stream sample...", 0.14)
+            video = generate_demo_video(job_dir / "source.mp4", duration=120)
         else:
             _update_progress(job_id, "Inspecting uploaded video...", 0.16)
             video = probe_video(local_path)
@@ -381,6 +381,8 @@ def trim_or_recrop_clip(job_id: str, clip_id: str, req: TrimClipRequest) -> dict
     job = _get_job(job_id)
     if req.end <= req.start + 1.0:
         raise HTTPException(status_code=400, detail="Clip duration must be at least 1 second.")
+    if req.end - req.start > 120.0:
+        raise HTTPException(status_code=400, detail="Clip duration cannot exceed 2 minutes (120s).")
     video = _dict_to_video(job["video"])
     with _JOB_LOCK:
         idx = _find_clip_idx(job, clip_id)
@@ -495,4 +497,4 @@ def serve_ui():
     index = STATIC_DIR / "index.html"
     if not index.exists():
         return JSONResponse({"message": "ViralCuts API running. UI loading..."})
-    return FileResponse(index)
+    return FileResponse(index, headers={"Cache-Control": "no-store"})

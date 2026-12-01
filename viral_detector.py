@@ -379,8 +379,8 @@ def detect_viral_clips(
     elif duration >= 70:
         min_len, max_len, target_len = 9.0, 16.0, 12.0
     else:
-        min_len = max(4.0, duration * 0.22)
-        max_len = max(min_len + 2.0, duration * 0.45)
+        min_len = max(3.5, duration * 0.16)
+        max_len = max(min_len + 2.0, duration * 0.35)
         target_len = (min_len + max_len) * 0.5
 
     # Generate candidate windows around local peaks, hook word starts, and uniform coverage
@@ -438,7 +438,8 @@ def detect_viral_clips(
 
         a_score = float(np.mean(audio_energy[s0:s1]) * 0.6 + np.max(audio_energy[s0:s1]) * 0.4)
         p_score = float(np.mean(pacing_norm[s0:s1]))
-        v_score = float(np.mean(motion_norm[s0:s1]) * 0.7 + (0.3 if np.std(face_x[s0:s1]) >= 0 else 0.0))
+        subject_active = float(np.mean(np.abs(face_x[s0:s1] - 0.5) > 0.015))
+        v_score = float(np.mean(motion_norm[s0:s1]) * 0.72 + subject_active * 0.28)
         h_score = float(min(1.0, np.sum(hook_sec[s0:hook_end]) / 2.2 + np.mean(hook_norm[s0:s1]) * 0.4))
 
         # Slight bonus for non-silent opening and crisp duration in sweet spot

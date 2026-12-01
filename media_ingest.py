@@ -156,15 +156,16 @@ def _extract_yt_subtitles(info: dict) -> list[dict]:
 def download_media(
     url: str,
     out_dir: str | Path,
-    live_seconds: int = 240,
+    live_seconds: int = 120,
     max_height: int = 1080,
     progress_cb: Optional[Callable[[str, float], None]] = None,
 ) -> tuple[VideoInfo, list[dict]]:
-    """Download a YouTube video or bounded window of a live stream to MP4.
+    """Download a YouTube video or bounded window (max 2 min) of a live stream to MP4.
 
     Returns (VideoInfo, pre_extracted_subtitles).
     """
     ffmpeg = ensure_ffmpeg()
+    live_seconds = min(120, max(30, int(live_seconds)))
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     target_mp4 = out_path / "source.mp4"
@@ -179,20 +180,23 @@ def download_media(
 
     if is_live:
         if progress_cb:
-            progress_cb(f"Capturing {live_seconds}s from live stream...", 0.12)
+            progress_cb(f"Capturing {live_seconds}s (2 min cap) from live stream...", 0.12)
         stream_url = raw.get("manifest_url") or raw.get("url")
         if not stream_url:
             formats = [f for f in (raw.get("formats") or []) if f.get("url")]
             if formats:
                 stream_url = formats[-1]["url"]
+        captured = False
         if stream_url:
-            cmd = [
-                ffmpeg,
-                "-y",
+            ua = (raw.get("http_headers") or {}).get("User-Agent")
+            cmd = [ffmpeg, "-y"]
+            if ua:
+                cmd.extend(["-user_agent", ua])
+            cmd.extend([
                 "-i",
                 stream_url,
                 "-t",
-                str(max(60, int(live_seconds))),
+                str(live_seconds),
                 "-vf",
                 f"scale=-2:'min({max_height},ih)'",
                 "-c:v",
@@ -208,11 +212,16 @@ def download_media(
                 "-movflags",
                 "+faststart",
                 str(target_mp4),
-            ]
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if proc.returncode != 0 or not target_mp4.exists():
-                raise RuntimeError(f"Live stream capture failed: {proc.stderr[-500:]}")
-        else:
+            ])
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=live_seconds + 60,
+            )
+            captured = proc.returncode == 0 and target_mp4.exists()
+        if not captured:
             ydl_opts = {
                 "quiet": True,
                 "no_warnings": True,
@@ -221,7 +230,7 @@ def download_media(
                 "outtmpl": str(out_path / "source.%(ext)s"),
                 "live_from_start": False,
                 "external_downloader": "ffmpeg",
-                "external_downloader_args": {"ffmpeg_i": ["-t", str(max(60, int(live_seconds)))]},
+                "external_downloader_args": {"ffmpeg_i": ["-t", str(live_seconds)]},
             }
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([url])
@@ -280,7 +289,7 @@ def download_media(
     return info, pre_subs
 
 
-def generate_demo_video(out_path: str | Path, duration: int = 220) -> VideoInfo:
+def generate_demo_video(out_path: str | Path, duration: int = 120) -> VideoInfo:
     """Create a synthetic 16:9 multi-scene video with spoken hooks for offline/demo runs."""
     import numpy as np
 

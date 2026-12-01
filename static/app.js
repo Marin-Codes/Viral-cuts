@@ -12,6 +12,7 @@ const state = {
   selectedClipId: null,
   pollTimer: null,
   saveTimer: null,
+  rafId: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -47,11 +48,11 @@ async function refreshRecentJobs() {
     const res = await fetch("/api/jobs");
     const jobs = await res.json();
     const sel = el("recent-jobs");
-    sel.innerHTML = `<option value="">Recent Jobs (${jobs.length})</option>`;
+    sel.innerHTML = `<option value="">History (${jobs.length})</option>`;
     for (const j of jobs) {
       const opt = document.createElement("option");
       opt.value = j.job_id;
-      opt.textContent = `${j.title.slice(0, 26)} (${j.clip_count} clips)`;
+      opt.textContent = `${j.title.slice(0, 26)} (${j.clip_count})`;
       sel.appendChild(opt);
     }
   } catch (_) {}
@@ -96,8 +97,8 @@ function renderStudio() {
   const job = state.job;
   if (!job) return;
   const video = job.video || {};
-  el("source-title").textContent = video.title || "Extracted Viral Clips";
-  el("source-meta").textContent = `${job.clips.length} vertical 9:16 clips · Source ${fmtTime(video.duration || 0)}`;
+  el("source-title").textContent = video.title || "Detected Clips";
+  el("source-meta").textContent = `${job.clips.length} clips · ${fmtTime(video.duration || 0)}`;
 
   if (!state.selectedClipId && job.clips.length > 0) {
     state.selectedClipId = job.clips[0].clip_id;
@@ -114,24 +115,17 @@ function renderClipsList() {
     const card = document.createElement("div");
     card.className = `clip-card ${clip.clip_id === state.selectedClipId ? "active" : ""}`;
     card.onclick = () => selectClip(clip.clip_id);
-    const s = clip.scores || {};
     card.innerHTML = `
       <div class="clip-top">
         <div class="clip-title">${escapeHtml(clip.title)}</div>
-        <span class="viral-pill">${clip.viral_score}/100</span>
+        <span class="viral-pill tabular">${clip.viral_score}</span>
       </div>
-      <div class="clip-meta">
-        <span>${fmtTime(clip.start)} - ${fmtTime(clip.end)} (${clip.duration}s)</span>
-        <span>${clip.captions.length} cues · ${clip.crop_mode}</span>
+      <div class="clip-meta tabular">
+        <span>${fmtTime(clip.start)} &ndash; ${fmtTime(clip.end)} &middot; ${clip.duration}s</span>
+        <span>${clip.captions.length} cues</span>
       </div>
-      <div class="mini-bars">
-        <div>Audio<div class="mini-bar-track"><div class="mini-bar-fill" style="width:${s.audio || 50}%"></div></div></div>
-        <div>Hook<div class="mini-bar-track"><div class="mini-bar-fill" style="width:${s.hook || 50}%"></div></div></div>
-        <div>Pace<div class="mini-bar-track"><div class="mini-bar-fill" style="width:${s.pacing || 50}%"></div></div></div>
-        <div>Motion<div class="mini-bar-track"><div class="mini-bar-fill" style="width:${s.visual || 50}%"></div></div></div>
-      </div>
-      <div class="tag-row">
-        ${(clip.reasons || []).map((r) => `<span class="tag">${escapeHtml(r)}</span>`).join("")}
+      <div class="clip-tags">
+        ${(clip.reasons || []).map((r, idx) => `<span class="clip-tag t${idx % 3}">${escapeHtml(r)}</span>`).join("")}
       </div>
     `;
     list.appendChild(card);
@@ -144,11 +138,11 @@ function selectClip(clipId) {
   const clip = getSelectedClip();
   if (!clip) return;
 
+  const s = clip.scores || {};
   el("active-clip-title").textContent = clip.title;
-  el("active-score-badge").textContent = `${clip.viral_score}`;
-  el("active-clip-reasons").innerHTML = (clip.reasons || [])
-    .map((r) => `<span class="tag">${escapeHtml(r)}</span>`)
-    .join("");
+  el("active-score-badge").textContent = `${clip.viral_score}/100`;
+  el("active-clip-metrics").textContent =
+    `Audio ${s.audio || 0} · Hook ${s.hook || 0} · Pace ${s.pacing || 0} · Motion ${s.visual || 0}`;
 
   const vid = el("clip-video");
   vid.src = `${clip.preview_url}?t=${Date.now()}`;
@@ -162,7 +156,7 @@ function selectClip(clipId) {
     preset: "viral_bold",
     font_size: 68,
     primary_color: "#FFFFFF",
-    highlight_color: "#FFD426",
+    highlight_color: "#FFE59A",
     position: "bottom",
     uppercase: true,
   };
@@ -172,7 +166,7 @@ function selectClip(clipId) {
   el("cap-position").value = st.position;
   el("cap-size").value = st.font_size;
   el("cap-size-val").textContent = st.font_size;
-  el("cap-highlight").value = st.highlight_color;
+  el("cap-highlight").value = st.highlight_color || "#FFE59A";
   el("cap-uppercase").checked = st.uppercase;
 
   el("download-srt-link").href = `/api/jobs/${state.jobId}/clips/${clip.clip_id}/captions.srt`;
@@ -187,7 +181,7 @@ function renderCueEditor() {
   if (!clip) return;
 
   if (clip.captions.length === 0) {
-    container.innerHTML = `<p class="muted">No spoken captions auto-detected in this window. Click "+ Add Cue at Playhead" to add custom captions.</p>`;
+    container.innerHTML = `<p class="muted">No spoken captions auto-detected in this window. Click "+ Cue at Playhead" to add custom captions.</p>`;
     return;
   }
 
@@ -270,7 +264,7 @@ function updateLiveOverlay() {
   const active = clip.captions.find((c) => t >= c.start && t <= c.end) || null;
 
   document.querySelectorAll(".cue-row").forEach((r) => {
-    r.classList.toggle("is-active", active && r.dataset.cueId === active.id);
+    r.classList.toggle("is-active", Boolean(active && r.dataset.cueId === active.id));
   });
 
   if (!active || !active.text.trim()) {
@@ -284,13 +278,20 @@ function updateLiveOverlay() {
     .map((tok) => {
       const clean = tok.toLowerCase().replace(/[^a-z0-9!?]/g, "");
       if (HOOK_WORDS.has(clean) || /\d|[!?]/.test(tok)) {
-        return `<span style="color:${st.highlight_color || "#FFD426"}">${escapeHtml(tok)}</span>`;
+        return `<span style="color:${st.highlight_color || "#FFE59A"}">${escapeHtml(tok)}</span>`;
       }
       return escapeHtml(tok);
     })
     .join(" ");
 
   overlay.innerHTML = `<span class="cue-box">${colored}</span>`;
+}
+
+function syncLoop() {
+  updateLiveOverlay();
+  if (!el("clip-video").paused && !el("clip-video").ended) {
+    state.rafId = requestAnimationFrame(syncLoop);
+  }
 }
 
 function markDirtyAndSync() {
@@ -339,7 +340,6 @@ function escapeHtml(str) {
     .replaceAll('"', "&quot;");
 }
 
-// Event bindings
 el("url-form").onsubmit = async (e) => {
   e.preventDefault();
   const url = el("url-input").value.trim();
@@ -352,7 +352,7 @@ el("url-form").onsubmit = async (e) => {
     body: JSON.stringify({
       url,
       target_clips: Math.max(10, parseInt(el("clip-count").value, 10) || 10),
-      live_seconds: parseInt(el("live-seconds").value, 10) || 240,
+      live_seconds: Math.min(120, Math.max(30, parseInt(el("live-seconds").value, 10) || 120)),
       model_name: el("whisper-model").value,
       crop_mode: el("crop-mode").value,
     }),
@@ -368,7 +368,7 @@ el("url-form").onsubmit = async (e) => {
 
 el("demo-btn").onclick = async () => {
   el("analyze-btn").disabled = true;
-  showBanner("Starting offline demo live stream...", 0.04);
+  showBanner("Starting 2 min demo live stream...", 0.04);
   const res = await fetch(
     `/api/jobs/demo?target_clips=${Math.max(10, parseInt(el("clip-count").value, 10) || 10)}&model_name=${el("whisper-model").value}&crop_mode=${el("crop-mode").value}`,
     { method: "POST" }
@@ -403,6 +403,14 @@ el("recent-jobs").onchange = (e) => {
 
 el("clip-video").ontimeupdate = updateLiveOverlay;
 el("clip-video").onseeked = updateLiveOverlay;
+el("clip-video").onplay = () => {
+  if (state.rafId) cancelAnimationFrame(state.rafId);
+  state.rafId = requestAnimationFrame(syncLoop);
+};
+el("clip-video").onpause = () => {
+  if (state.rafId) cancelAnimationFrame(state.rafId);
+  updateLiveOverlay();
+};
 
 ["cap-preset", "cap-position", "cap-size", "cap-highlight", "cap-uppercase"].forEach((id) => {
   el(id).oninput = readStyleControls;
@@ -430,7 +438,7 @@ el("apply-trim-btn").onclick = async () => {
   const clip = getSelectedClip();
   if (!clip) return;
   el("apply-trim-btn").disabled = true;
-  el("apply-trim-btn").textContent = "Re-rendering...";
+  el("apply-trim-btn").textContent = "Applying...";
   const res = await fetch(`/api/jobs/${state.jobId}/clips/${clip.clip_id}/trim`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
@@ -441,7 +449,7 @@ el("apply-trim-btn").onclick = async () => {
     }),
   });
   el("apply-trim-btn").disabled = false;
-  el("apply-trim-btn").textContent = "Apply Trim / Crop";
+  el("apply-trim-btn").textContent = "Apply";
   if (res.ok) {
     const updated = await res.json();
     const idx = state.job.clips.findIndex((c) => c.clip_id === updated.clip_id);
@@ -455,11 +463,12 @@ el("export-clip-btn").onclick = async () => {
   if (!clip) return;
   await saveCaptions();
   const btn = el("export-clip-btn");
+  const label = btn.querySelector("span") || btn;
   btn.disabled = true;
-  btn.textContent = "Burning Captions & Encoding 1080p MP4...";
+  label.textContent = "Encoding 1080p MP4...";
   const res = await fetch(`/api/jobs/${state.jobId}/clips/${clip.clip_id}/export`, { method: "POST" });
   btn.disabled = false;
-  btn.textContent = "Export 1080p Vertical MP4 (Burned Captions)";
+  label.textContent = "Export 1080p Vertical MP4";
   if (res.ok) {
     window.location.href = `/api/jobs/${state.jobId}/clips/${clip.clip_id}/download`;
   }
@@ -469,13 +478,13 @@ el("export-all-btn").onclick = async () => {
   if (!state.jobId) return;
   const btn = el("export-all-btn");
   btn.disabled = true;
-  btn.textContent = "Exporting 10+ Clips...";
+  btn.textContent = "Exporting...";
   const res = await fetch(`/api/jobs/${state.jobId}/export-all`, { method: "POST" });
   btn.disabled = false;
-  btn.textContent = "Export All 1080p";
+  btn.textContent = "Export All";
   if (res.ok) {
     const data = await res.json();
-    alert(`Exported ${data.exported_count} vertical 1080x1920 MP4 clips with burned-in captions into jobs/${state.jobId}/exports/`);
+    alert(`Exported ${data.exported_count} vertical 1080x1920 MP4 clips into jobs/${state.jobId}/exports/`);
   }
 };
 
