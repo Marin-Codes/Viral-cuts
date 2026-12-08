@@ -277,11 +277,11 @@ function drawDemoFrame(clip, relTime) {
   const h = canvas.height;
   const absT = clip.start + relTime;
 
-  ctx.fillStyle = "#775e57";
+  ctx.fillStyle = "#161820";
   ctx.fillRect(0, 0, w, h);
 
   // Warm ambient studio rings
-  ctx.fillStyle = "rgba(178, 91, 100, 0.14)";
+  ctx.fillStyle = "rgba(255, 229, 154, 0.14)";
   ctx.beginPath();
   ctx.arc(w / 2 + Math.sin(absT * 0.7) * 55, 360, 175, 0, Math.PI * 2);
   ctx.fill();
@@ -289,11 +289,11 @@ function drawDemoFrame(clip, relTime) {
   // Animated speaker avatar
   const cx = w / 2 + Math.sin(absT * 1.1) * 32;
   const cy = 365;
-  ctx.fillStyle = "#f8f5f0";
+  ctx.fillStyle = "#F7F3EF";
   ctx.beginPath();
   ctx.arc(cx, cy, 88, 0, Math.PI * 2);
   ctx.fill();
-  ctx.fillStyle = "#775e57";
+  ctx.fillStyle = "#111111";
   ctx.beginPath();
   ctx.ellipse(cx - 24, cy - 12, 8, 13, 0, 0, Math.PI * 2);
   ctx.ellipse(cx + 24, cy - 12, 8, 13, 0, 0, Math.PI * 2);
@@ -302,14 +302,14 @@ function drawDemoFrame(clip, relTime) {
   // Audio reactive bars
   for (let i = 0; i < 18; i++) {
     const bh = 16 + Math.abs(Math.sin(absT * 5 + i * 0.6)) * 54;
-    ctx.fillStyle = i % 3 === 0 ? "#b25b64" : i % 3 === 1 ? "#e6b3b8" : "#d9d1ce";
+    ctx.fillStyle = i % 3 === 0 ? "#FFE59A" : i % 3 === 1 ? "#B7E1D1" : "#FFB5C1";
     ctx.fillRect(68 + i * 23, 560 - bh / 2, 12, bh);
   }
 
   ctx.fillStyle = "#FFFFFF";
   ctx.font = "700 20px system-ui, sans-serif";
   ctx.fillText(`VIRALCUTS CLOUD · ${clip.clip_id.toUpperCase()}`, 38, 66);
-  ctx.fillStyle = "#b25b64";
+  ctx.fillStyle = "#FFE59A";
   ctx.font = "600 18px system-ui, sans-serif";
   ctx.fillText(`SCORE ${clip.viral_score}/100 · ${fmtTime(absT)}`, 38, 98);
 }
@@ -864,7 +864,7 @@ async function exportBrowserBurnedVideo(clip) {
           resolve();
           return;
         }
-        ctx.fillStyle = "#775e57";
+        ctx.fillStyle = "#111111";
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         const vw = srcVid.videoWidth || 1280;
         const vh = srcVid.videoHeight || 720;
