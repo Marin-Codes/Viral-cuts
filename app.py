@@ -531,11 +531,26 @@ def update_clip_captions(job_id: str, clip_id: str, req: UpdateCaptionsRequest) 
                 "text": cue.text.strip(),
             }
         )
-    if not HAS_LOCAL_MEDIA and job_id not in _JOBS and not (JOBS_DIR / job_id / "job.json").exists():
-        # Stateless serverless fallback: acknowledge edited captions cleanly
+
+    # Locate the job in memory or on disk so caption edits are persisted
+    # even across serverless cold starts where _JOBS is empty.
+    job = None
+    with _JOB_LOCK:
+        job = _JOBS.get(job_id)
+    if not job:
+        p = JOBS_DIR / job_id / "job.json"
+        if p.exists():
+            try:
+                job = json.loads(p.read_text(encoding="utf-8"))
+                with _JOB_LOCK:
+                    _JOBS[job_id] = job
+            except Exception:
+                job = None
+
+    if not job:
+        # Truly stateless: no job in memory or on disk, just acknowledge
         return {"clip_id": clip_id, "captions": cues, "style": req.style.model_dump() if req.style else None}
 
-    job = _get_job(job_id)
     with _JOB_LOCK:
         idx = _find_clip_idx(job, clip_id)
         job["clips"][idx]["captions"] = cues
