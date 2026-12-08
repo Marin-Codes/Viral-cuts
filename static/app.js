@@ -185,8 +185,9 @@ function renderClipsList() {
         <span>${fmtTime(clip.start)} &ndash; ${fmtTime(clip.end)} &middot; ${clip.duration}s</span>
         <span>${clip.captions.length} cues</span>
       </div>
-      <div class="clip-tags">
-        ${(clip.reasons || []).map((r, idx) => `<span class="clip-tag t${idx % 3}">${escapeHtml(r)}</span>`).join("")}
+      <div class="clip-reason-line">
+        <span class="reason-dot" aria-hidden="true"></span>
+        <span>${escapeHtml((clip.reasons || []).join(" · "))}</span>
       </div>
     `;
     list.appendChild(card);
@@ -819,12 +820,23 @@ async function exportBrowserBurnedVideo(clip) {
   canvas.height = 1280;
   const ctx = canvas.getContext("2d");
 
-  const mime = MediaRecorder.isTypeSupported("video/mp4;codecs=avc1")
-    ? "video/mp4;codecs=avc1"
-    : "video/webm;codecs=vp8";
+  const mime =
+    ["video/mp4;codecs=avc1", "video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"].find((t) =>
+      MediaRecorder.isTypeSupported(t)
+    ) || "";
   const ext = mime.startsWith("video/mp4") ? "mp4" : "webm";
   const stream = canvas.captureStream(25);
-  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 3500000 });
+  try {
+    if (clip.source_type === "browser_file") {
+      const vidStream = el("clip-video").captureStream ? el("clip-video").captureStream() : null;
+      if (vidStream) {
+        vidStream.getAudioTracks().forEach((tr) => stream.addTrack(tr));
+      }
+    }
+  } catch (_) {}
+  const rec = mime
+    ? new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 3500000 })
+    : new MediaRecorder(stream);
   const chunks = [];
   rec.ondataavailable = (e) => {
     if (e.data && e.data.size > 0) chunks.push(e.data);
@@ -1162,5 +1174,9 @@ el("export-all-btn").onclick = async () => {
     alert(`Exported ${data.exported_count} vertical 1080x1920 MP4 clips into jobs/${state.jobId}/exports/`);
   }
 };
+
+if (el("hero-demo-btn")) {
+  el("hero-demo-btn").onclick = () => el("demo-btn").click();
+}
 
 initCapabilities();

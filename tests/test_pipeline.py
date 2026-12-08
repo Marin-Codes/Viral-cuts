@@ -71,17 +71,27 @@ def test_pipeline_components(tmp: Path) -> None:
     print("UNIT PIPELINE TESTS PASSED!")
 
 
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _urlopen(url_or_req, timeout: int = 60):
+    return _DIRECT_OPENER.open(url_or_req, timeout=timeout)
+
+
 def _http_json(url: str, method: str = "GET", payload: dict | None = None) -> dict:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with _urlopen(req, timeout=60) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
 def test_live_http_server(tmp: Path) -> None:
     print("[HTTP] Starting live Uvicorn server and testing full web app API workflow...")
-    port = 8765
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
     base = f"http://127.0.0.1:{port}"
     log_file = tmp / "uvicorn.log"
     lf = log_file.open("w", encoding="utf-8")
@@ -94,8 +104,9 @@ def test_live_http_server(tmp: Path) -> None:
         text=True,
     )
     created_job_id = None
+    last_err = ""
     try:
-        for _ in range(100):
+        for _ in range(120):
             if proc.poll() is not None:
                 lf.flush()
                 raise RuntimeError(f"Uvicorn exited early ({proc.returncode}):\n{log_file.read_text(encoding='utf-8')}")
@@ -103,13 +114,14 @@ def test_live_http_server(tmp: Path) -> None:
                 res = _http_json(f"{base}/api/health")
                 if res.get("ok"):
                     break
-            except Exception:
+            except Exception as exc:
+                last_err = repr(exc)
                 time.sleep(0.25)
         else:
             lf.flush()
-            raise RuntimeError(f"Uvicorn failed to respond on /api/health:\n{log_file.read_text(encoding='utf-8')}")
+            raise RuntimeError(f"Uvicorn failed to respond on {base}/api/health ({last_err}):\n{log_file.read_text(encoding='utf-8')}")
 
-        with urllib.request.urlopen(f"{base}/", timeout=10) as resp:
+        with _urlopen(f"{base}/", timeout=10) as resp:
             html = resp.read().decode("utf-8")
             assert "Caption Editing Section" in html and "ViralCuts" in html
             assert 'value="30"' in html and 'value="120"' in html and "2 min" in html
@@ -149,7 +161,7 @@ def test_live_http_server(tmp: Path) -> None:
         first_clip = job["clips"][0]
         clip_id = first_clip["clip_id"]
 
-        with urllib.request.urlopen(f"{base}{first_clip['preview_url']}", timeout=20) as resp:
+        with _urlopen(f"{base}{first_clip['preview_url']}", timeout=20) as resp:
             assert resp.status == 200
             assert len(resp.read(1024)) == 1024
 
@@ -189,12 +201,12 @@ def test_live_http_server(tmp: Path) -> None:
         assert exp["exported"] is True and exp["size_bytes"] > 10000
 
         dl_mp4 = tmp / "downloaded_1080p.mp4"
-        with urllib.request.urlopen(f"{base}{exp['download_url']}", timeout=30) as resp:
+        with _urlopen(f"{base}{exp['download_url']}", timeout=30) as resp:
             dl_mp4.write_bytes(resp.read())
         dl_info = mi.probe_video(str(dl_mp4))
         assert dl_info.width == 1080 and dl_info.height == 1920
 
-        with urllib.request.urlopen(f"{base}/api/jobs/{created_job_id}/clips/{clip_id}/captions.srt", timeout=10) as resp:
+        with _urlopen(f"{base}/api/jobs/{created_job_id}/clips/{clip_id}/captions.srt", timeout=10) as resp:
             srt_text = resp.read().decode("utf-8")
             assert "EDITED VIRAL HOOK" in srt_text
         print("LIVE HTTP SERVER TESTS PASSED!")
@@ -209,14 +221,101 @@ def test_live_http_server(tmp: Path) -> None:
             shutil.rmtree(ROOT / "jobs" / created_job_id, ignore_errors=True)
 
 
+def test_cloud_serverless_mode() -> None:
+    """Verify Vercel serverless bundle imports & runs with cv2/numpy/whisper/imageio_ffmpeg blocked."""
+    print("[CLOUD] Testing Vercel serverless mode (VERCEL=1, zero ML/FFmpeg libs)...")
+    req_txt = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    for heavy in ("openai-whisper", "torch", "opencv-python", "scipy", "imageio-ffmpeg"):
+        assert heavy not in req_txt, f"Heavy dependency {heavy} must stay out of Vercel requirements.txt"
+    vercel_cfg = json.loads((ROOT / "vercel.json").read_text(encoding="utf-8"))
+    assert "app.py" in vercel_cfg.get("functions", {})
+    assert (ROOT / ".vercelignore").exists()
+
+    cloud_script = """
+import json, os, sys
+os.environ["VERCEL"] = "1"
+for blocked in ("cv2", "numpy", "whisper", "imageio_ffmpeg", "torch"):
+    sys.modules[blocked] = None
+sys.path.insert(0, os.getcwd())
+
+import media_ingest as mi
+import viral_detector as vd
+import video_renderer as vr
+import app as a
+
+assert a.IS_SERVERLESS is True
+assert a.HAS_LOCAL_MEDIA is False
+h = a.health()
+assert h["ok"] is True and h["serverless"] is True and h["local_media"] is False
+
+# 1. Test cloud YouTube heatmap + JSON3 word caption clipping on 120s live stream
+meta = {
+    "id": "dQw4w9WgXcQ",
+    "youtube_id": "dQw4w9WgXcQ",
+    "title": "Cloud Live Stream Test",
+    "duration": 600.0,
+    "is_live": True,
+    "heatmap": [{"start_time": i * 10.0, "end_time": i * 10.0 + 8.0, "value": 0.9 - i * 0.03} for i in range(12)],
+    "chapters": [{"start_time": 0.0, "title": "Intro"}, {"start_time": 55.0, "title": "Main"}],
+    "word_subs": [
+        {"start": 2.0 + i * 2.5, "end": 2.4 + i * 2.5, "word": w}
+        for i, w in enumerate(["Wait", "nobody", "tells", "you", "the", "secret", "truth!", "Why", "actually", "crazy", "first", "million", "stop", "watch", "never", "best"] * 3)
+    ],
+}
+clips = vd.detect_viral_clips_cloud(meta, target_clips=10, crop_mode="smart", live_seconds=120)
+assert len(clips) >= 10, f"Expected >= 10 cloud clips, got {len(clips)}"
+assert all(c.end <= 120.05 for c in clips), "Cloud live stream exceeded 2-min live cap!"
+assert sum(len(c.captions) for c in clips) > 0
+
+# 2. Test inline serverless demo job & stateless SRT export (simulating cold Lambda with empty _JOBS)
+demo_job = a.create_demo_job(target_clips=10)
+assert demo_job["status"] == "ready"
+assert len(demo_job["clips"]) >= 10
+assert demo_job["clips"][0]["source_type"] == "browser_demo"
+
+a._JOBS.clear()
+ack = a.update_clip_captions(
+    demo_job["job_id"],
+    "clip-01",
+    a.UpdateCaptionsRequest(
+        captions=[a.CaptionCuePayload(id="c1", start=0.1, end=1.8, text="CLOUD STATELESS EDIT")],
+    ),
+)
+assert ack["captions"][0]["text"] == "CLOUD STATELESS EDIT"
+
+srt_resp = a.export_stateless_srt(
+    a.StatelessSrtRequest(
+        clip_id="clip-01",
+        captions=[a.CaptionCuePayload(id="c1", start=0.1, end=1.8, text="CLOUD STATELESS EDIT")],
+    )
+)
+assert b"CLOUD STATELESS EDIT" in srt_resp.body
+print("CLOUD SERVERLESS TESTS PASSED!")
+"""
+    env = dict(**__import__("os").environ)
+    env["VERCEL"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", cloud_script],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Cloud mode test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+    print(proc.stdout.strip())
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=("unit", "http", "all"), default="all")
+    parser.add_argument("--mode", choices=("unit", "cloud", "http", "all"), default="all")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         if args.mode in ("unit", "all"):
             test_pipeline_components(tmp)
+        if args.mode in ("cloud", "all"):
+            test_cloud_serverless_mode()
         if args.mode in ("http", "all"):
             test_live_http_server(tmp)
 
