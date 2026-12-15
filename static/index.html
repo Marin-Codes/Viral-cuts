@@ -5,12 +5,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ViralCuts — Vertical Clip Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
 </head>
 
 <body>
-  <header class="topbar">
-    <div class="brand">
+  <header class="topbar bento-bar">
+    <div class="tile brand-tile">
       <span class="brand-logo" aria-hidden="true">
         <svg viewBox="0 0 48 32" width="36" height="24" fill="none">
           <circle cx="15" cy="16" r="11" fill="#111111" />
@@ -25,10 +25,16 @@
       </div>
     </div>
 
-    <form id="url-form" class="link-pill">
-      <input id="url-input" type="text"
-        placeholder="Paste YouTube video or live stream link..."
-        autocomplete="off" />
+    <form id="url-form" class="tile link-tile">
+      <div class="link-row">
+        <input id="url-input" type="text"
+          placeholder="Paste YouTube video or live stream link..."
+          autocomplete="off" />
+        <button id="analyze-btn" type="submit" class="btn-primary btn-arrow">
+          <span>Extract Clips</span>
+          <span class="arrow-dot" aria-hidden="true">&rarr;</span>
+        </button>
+      </div>
       <div class="pill-controls">
         <label class="ctrl" title="Minimum viral clips to generate">
           <span>Clips</span>
@@ -59,13 +65,9 @@
           </select>
         </label>
       </div>
-      <button id="analyze-btn" type="submit" class="btn-primary btn-arrow">
-        <span>Extract Clips</span>
-        <span class="arrow-dot" aria-hidden="true">&rarr;</span>
-      </button>
     </form>
 
-    <div class="alt-actions">
+    <div class="tile actions-tile">
       <label class="btn-secondary upload-btn">
         Upload
         <input id="upload-input" type="file" accept=".mp4,.mov,.mkv,.webm,.m4v,.avi" hidden />
@@ -93,14 +95,13 @@
 
   <main id="empty-state" class="empty-state">
     <div class="bento-hero">
-      <div class="hero-copy">
+      <div class="tile hero-copy-tile">
         <span class="hero-kicker">LIVE &amp; VOD &middot; 9:16 STUDIO</span>
         <h2>Curate ten <span class="highlight-word">viral shorts</span> from any stream.</h2>
         <p class="lead">
           Paste a YouTube video or live stream link to surface peak moments,
           frame them cleanly in <strong>9:16</strong>, and refine every word inside the caption editor.
         </p>
-
         <div class="hero-cta-row">
           <button id="hero-demo-btn" type="button" class="btn-primary btn-arrow">
             <span>Try 2-Min Demo</span>
@@ -108,16 +109,9 @@
           </button>
           <label for="upload-input" class="btn-secondary upload-btn">Upload Local Video</label>
         </div>
-
-        <div class="chip-row">
-          <span class="chip chip-yellow">10+ Ranked Shorts</span>
-          <span class="chip chip-pink">30s&ndash;2m Live Cap</span>
-          <span class="chip chip-mint">Smart 9:16 Framing</span>
-          <span class="chip chip-blue">Live Caption Editor</span>
-        </div>
       </div>
 
-      <div class="hero-art" aria-hidden="true">
+      <div class="tile hero-art-tile" aria-hidden="true">
         <div class="hero-phone-card">
           <div class="mini-phone-notch"></div>
           <svg viewBox="0 0 180 230" width="170" height="215" fill="none">
@@ -132,6 +126,11 @@
           <div class="mini-caption-pill">WAIT, NOBODY TELLS YOU THIS</div>
         </div>
       </div>
+
+      <div class="tile stat-tile"><span class="stat-dot dot-yellow"></span><strong>10+</strong><span class="stat-label">Ranked shorts</span></div>
+      <div class="tile stat-tile"><span class="stat-dot dot-pink"></span><strong>30s&ndash;2m</strong><span class="stat-label">Live capture cap</span></div>
+      <div class="tile stat-tile"><span class="stat-dot dot-mint"></span><strong>9:16</strong><span class="stat-label">Smart framing</span></div>
+      <div class="tile stat-tile"><span class="stat-dot dot-blue"></span><strong>Live</strong><span class="stat-label">Caption editor</span></div>
     </div>
   </main>
 
@@ -247,7 +246,7 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=6"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 
 </html>
