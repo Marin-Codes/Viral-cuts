@@ -254,13 +254,26 @@ button:active { transform: scale(0.98); }
 }
 
 /* ---- Studio: bento grid areas ---- */
+@media (min-width: 1181px) {
+  body:has(#studio:not(.hidden)) {
+    height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .studio {
+    flex: 1 1 0;
+    min-height: 0;
+    height: auto;
+  }
+}
+
 .studio {
   display: grid;
   grid-template-columns: 290px minmax(320px, 1fr) 360px;
   grid-template-areas: "clips stage caption";
   gap: 0.85rem;
   padding: 0.85rem 1.25rem 1.25rem;
-  height: calc(100dvh - 92px);
 }
 .clips-panel { grid-area: clips; }
 .player-panel { grid-area: stage; }
@@ -356,12 +369,15 @@ button:active { transform: scale(0.98); }
 .phone-frame {
   position: relative;
   aspect-ratio: 9 / 16;
-  height: 100%; max-height: 100%; max-width: 100%;
+  height: 100%; width: auto; max-height: 100%; max-width: 100%;
   background: var(--ink);
   border-radius: 30px;
   overflow: hidden;
   border: 3.5px solid var(--ink);
   box-shadow: 0 18px 44px rgba(17, 17, 17, 0.14);
+}
+@media (max-width: 1180px) {
+  .phone-frame { height: 500px; }
 }
 .phone-notch {
   position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
@@ -401,19 +417,29 @@ button:active { transform: scale(0.98); }
 }
 
 .trim-bar {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem;
-  padding: 0.6rem 1rem 0.85rem; background: var(--card);
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.42rem;
+  padding: 0.55rem 0.9rem 0.8rem; background: var(--card);
 }
 .trim-bar label {
-  display: flex; align-items: center; gap: 0.32rem;
+  display: flex; align-items: center; gap: 0.28rem;
   font-size: 0.74rem; font-weight: 600; color: var(--ink-muted);
 }
 .trim-bar input, .trim-bar select {
   background: var(--cream-card); border: 1px solid var(--border-strong); color: var(--ink);
-  border-radius: 10px; padding: 0.32rem 0.48rem;
-  font-size: 0.76rem; font-weight: 600; width: 64px;
+  border-radius: 10px; padding: 0.3rem 0.44rem;
+  font-size: 0.75rem; font-weight: 600; width: 62px;
 }
-.trim-bar select { width: 108px; }
+.trim-bar select { width: 102px; }
+.btn-mini {
+  background: var(--cream-card); color: var(--ink); border: 1px solid var(--border-strong);
+  border-radius: 999px; padding: 0.24rem 0.54rem; font-size: 0.7rem; font-weight: 700;
+}
+.btn-mini:hover { background: var(--yellow); border-color: var(--yellow); }
+.trim-status {
+  font-size: 0.71rem; font-weight: 600; color: var(--ink);
+  background: var(--mint); padding: 0.18rem 0.55rem; border-radius: 999px;
+}
+.trim-status.is-error { background: var(--pink); color: var(--ink); }
 
 /* Caption panel */
 .save-status {

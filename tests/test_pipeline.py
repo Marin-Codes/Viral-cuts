@@ -125,6 +125,7 @@ def test_live_http_server(tmp: Path) -> None:
             html = resp.read().decode("utf-8")
             assert "Caption Editing Section" in html and "ViralCuts" in html
             assert 'value="30"' in html and 'value="120"' in html and "2 min" in html
+            assert "set-in-btn" in html and "set-out-btn" in html and "yt-mute-btn" in html
 
         try:
             _http_json(f"{base}/api/jobs", method="POST", payload={"url": "not-a-url"})
@@ -190,12 +191,14 @@ def test_live_http_server(tmp: Path) -> None:
             f"{base}/api/jobs/{created_job_id}/clips/{clip_id}/trim",
             method="PUT",
             payload={
-                "start": first_clip["start"],
-                "end": min(first_clip["end"], first_clip["start"] + 10.0),
+                "start": first_clip["start"] + 0.5,
+                "end": min(first_clip["end"], first_clip["start"] + 10.5),
                 "crop_mode": "blur_fit",
             },
         )
         assert trimmed["crop_mode"] == "blur_fit"
+        # Cue at 2.5..4.8 shifted by -0.5 -> 2.0..4.3
+        assert trimmed["captions"][1]["start"] == 2.0
 
         exp = _http_json(f"{base}/api/jobs/{created_job_id}/clips/{clip_id}/export", method="POST")
         assert exp["exported"] is True and exp["size_bytes"] > 10000

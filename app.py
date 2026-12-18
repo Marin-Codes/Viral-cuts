@@ -583,9 +583,29 @@ def trim_or_recrop_clip(job_id: str, clip_id: str, req: TrimClipRequest) -> dict
         idx = _find_clip_idx(job, clip_id)
         clip_d = dict(job["clips"][idx])
 
-    clip_d["start"] = round(min(req.start, max(0.0, video.duration - 1.5)), 2)
-    clip_d["end"] = round(min(req.end, video.duration), 2)
-    clip_d["duration"] = round(clip_d["end"] - clip_d["start"], 2)
+    old_start = float(clip_d["start"])
+    new_start = round(max(0.0, min(req.start, max(0.0, video.duration - 1.5))), 2)
+    new_end = round(min(req.end, video.duration), 2)
+    if new_end <= new_start + 1.0:
+        raise HTTPException(status_code=400, detail="Trimmed clip must be at least 1 second within source duration.")
+    new_dur = round(new_end - new_start, 2)
+
+    delta = new_start - old_start
+    if abs(delta) > 0.01 or new_dur < float(clip_d.get("duration") or new_dur):
+        shifted = []
+        for c in clip_d.get("captions") or []:
+            cs = round(float(c["start"]) - delta, 2)
+            ce = round(float(c["end"]) - delta, 2)
+            if ce <= 0.05 or cs >= new_dur - 0.05:
+                continue
+            cs_clamped = max(0.0, cs)
+            ce_clamped = min(new_dur, max(cs_clamped + 0.15, ce))
+            shifted.append({"id": c["id"], "start": cs_clamped, "end": ce_clamped, "text": c["text"]})
+        clip_d["captions"] = shifted
+
+    clip_d["start"] = new_start
+    clip_d["end"] = new_end
+    clip_d["duration"] = new_dur
     clip_d["crop_mode"] = req.crop_mode
     clip_d["exported"] = False
 

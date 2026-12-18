@@ -14,11 +14,12 @@ const state = {
   saveTimer: null,
   rafId: null,
   localMedia: true,
-  // Cloud/browser playback state
   ytPlayer: null,
   ytReady: false,
   ytLoading: false,
   ytPending: null,
+  ytLoadedVideoId: null,
+  ytMuted: false,
   demoPlaying: false,
   demoTime: 0,
   demoLastTs: 0,
@@ -72,6 +73,17 @@ function showBanner(stage, pct, error = null) {
   }
 }
 
+function showTrimStatus(msg, isError = false) {
+  const badge = el("trim-status");
+  if (!badge) return;
+  badge.textContent = msg;
+  badge.classList.toggle("is-error", isError);
+  badge.classList.remove("hidden");
+  if (!isError) {
+    setTimeout(() => badge.classList.add("hidden"), 2500);
+  }
+}
+
 function persistLocalJob() {
   try {
     if (state.job && state.job.cloud_mode) {
@@ -99,6 +111,7 @@ async function initCapabilities() {
 async function refreshRecentJobs() {
   try {
     const res = await fetch("/api/jobs");
+    if (!res.ok) return;
     const jobs = await res.json();
     const sel = el("recent-jobs");
     sel.innerHTML = `<option value="">History (${jobs.length})</option>`;
@@ -129,25 +142,31 @@ async function pollJob(jobId) {
   if (state.pollTimer) clearInterval(state.pollTimer);
 
   const tick = async () => {
-    const res = await fetch(`/api/jobs/${jobId}`);
-    if (!res.ok) return;
-    const job = await res.json();
-    state.job = job;
+    try {
+      const res = await fetch(`/api/jobs/${jobId}`);
+      if (!res.ok) return;
+      const job = await res.json();
+      state.job = job;
 
-    if (job.status === "error") {
+      if (job.status === "error") {
+        clearInterval(state.pollTimer);
+        showBanner("Failed", 1, job.error || "Unknown processing error");
+        el("analyze-btn").disabled = false;
+        return;
+      }
+
+      if (job.status !== "ready") {
+        showBanner(job.stage || "Processing...", job.progress || 0.05);
+        return;
+      }
+
       clearInterval(state.pollTimer);
-      showBanner("Failed", 1, job.error || "Unknown processing error");
+      openReadyJob(job);
+    } catch (err) {
+      clearInterval(state.pollTimer);
+      showBanner("Connection Error", 1, err.message || "Lost connection to server");
       el("analyze-btn").disabled = false;
-      return;
     }
-
-    if (job.status !== "ready") {
-      showBanner(job.stage || "Processing...", job.progress || 0.05);
-      return;
-    }
-
-    clearInterval(state.pollTimer);
-    openReadyJob(job);
   };
 
   await tick();
@@ -225,19 +244,34 @@ function loadYouTubeClip(clip) {
     blurBg.classList.add("hidden");
   }
   el("yt-stage").className = `yt-stage mode-${clip.crop_mode || "smart"}`;
+  el("yt-mute-btn").classList.remove("hidden");
 
   ensureYouTubeApi(() => {
-    if (state.ytPlayer && typeof state.ytPlayer.loadVideoById === "function") {
-      state.ytReady = true;
-      state.ytPlayer.loadVideoById({ videoId: clip.youtube_id, startSeconds: clip.start });
+    if (state.ytPlayer && state.ytReady && typeof state.ytPlayer.seekTo === "function") {
+      if (state.ytLoadedVideoId === clip.youtube_id) {
+        state.ytPlayer.seekTo(clip.start, true);
+        state.ytPlayer.playVideo();
+      } else {
+        state.ytLoadedVideoId = clip.youtube_id;
+        state.ytPlayer.loadVideoById({ videoId: clip.youtube_id, startSeconds: clip.start });
+      }
       el("cloud-play-btn").textContent = "Pause";
       return;
     }
+
+    if (state.ytPlayer) {
+      try { state.ytPlayer.destroy(); } catch (_) {}
+      state.ytPlayer = null;
+      state.ytReady = false;
+    }
+
+    state.ytLoadedVideoId = clip.youtube_id;
     state.ytPlayer = new window.YT.Player("yt-player", {
       videoId: clip.youtube_id,
       playerVars: {
         start: Math.floor(clip.start),
         autoplay: 1,
+        mute: 1,
         controls: 0,
         modestbranding: 1,
         rel: 0,
@@ -246,6 +280,8 @@ function loadYouTubeClip(clip) {
       events: {
         onReady: (ev) => {
           state.ytReady = true;
+          state.ytMuted = true;
+          el("yt-mute-btn").textContent = "Unmute";
           ev.target.seekTo(clip.start, true);
           ev.target.playVideo();
           el("cloud-play-btn").textContent = "Pause";
@@ -280,13 +316,11 @@ function drawDemoFrame(clip, relTime) {
   ctx.fillStyle = "#161820";
   ctx.fillRect(0, 0, w, h);
 
-  // Warm ambient studio rings
   ctx.fillStyle = "rgba(255, 229, 154, 0.14)";
   ctx.beginPath();
   ctx.arc(w / 2 + Math.sin(absT * 0.7) * 55, 360, 175, 0, Math.PI * 2);
   ctx.fill();
 
-  // Animated speaker avatar
   const cx = w / 2 + Math.sin(absT * 1.1) * 32;
   const cy = 365;
   ctx.fillStyle = "#F7F3EF";
@@ -299,7 +333,6 @@ function drawDemoFrame(clip, relTime) {
   ctx.ellipse(cx + 24, cy - 12, 8, 13, 0, 0, Math.PI * 2);
   ctx.fill();
 
-  // Audio reactive bars
   for (let i = 0; i < 18; i++) {
     const bh = 16 + Math.abs(Math.sin(absT * 5 + i * 0.6)) * 54;
     ctx.fillStyle = i % 3 === 0 ? "#FFE59A" : i % 3 === 1 ? "#B7E1D1" : "#FFB5C1";
@@ -312,6 +345,19 @@ function drawDemoFrame(clip, relTime) {
   ctx.fillStyle = "#FFE59A";
   ctx.font = "600 18px system-ui, sans-serif";
   ctx.fillText(`SCORE ${clip.viral_score}/100 · ${fmtTime(absT)}`, 38, 98);
+}
+
+function setVideoStartSafely(vid, startTime) {
+  const applySeek = () => {
+    try {
+      vid.currentTime = startTime;
+    } catch (_) {}
+  };
+  if (vid.readyState >= 1) {
+    applySeek();
+  } else {
+    vid.addEventListener("loadedmetadata", applySeek, { once: true });
+  }
 }
 
 function selectClip(clipId) {
@@ -334,10 +380,15 @@ function selectClip(clipId) {
   const expNote = el("export-note");
   phoneFrame.className = `phone-frame mode-${clip.crop_mode || "smart"}`;
   expNote.classList.add("hidden");
+  el("yt-mute-btn").classList.add("hidden");
 
   if (state.rafId) cancelAnimationFrame(state.rafId);
   state.demoPlaying = false;
   state.demoTime = 0;
+
+  if (clip.source_type !== "youtube" && state.ytPlayer && state.ytReady) {
+    try { state.ytPlayer.pauseVideo(); } catch (_) {}
+  }
 
   if (clip.source_type === "youtube" && clip.youtube_id) {
     vid.pause();
@@ -373,7 +424,7 @@ function selectClip(clipId) {
       vid.src = clip.preview_url;
       vid.load();
     }
-    vid.currentTime = clip.start;
+    setVideoStartSafely(vid, clip.start);
   } else {
     ytStage.classList.add("hidden");
     demoCanvas.classList.add("hidden");
@@ -451,11 +502,13 @@ function renderCueEditor() {
       seekClipRelative(cue.start, true);
     };
     row.querySelector(".cue-start").oninput = (e) => {
-      cue.start = parseFloat(e.target.value) || 0;
+      cue.start = Math.max(0, parseFloat(e.target.value) || 0);
+      updateLiveOverlay();
       markDirtyAndSync();
     };
     row.querySelector(".cue-end").oninput = (e) => {
-      cue.end = parseFloat(e.target.value) || 0.2;
+      cue.end = Math.max(cue.start + 0.1, parseFloat(e.target.value) || 0.2);
+      updateLiveOverlay();
       markDirtyAndSync();
     };
     row.querySelector(".cue-text").oninput = (e) => {
@@ -502,6 +555,8 @@ function seekClipRelative(relSec, autoPlay = false) {
   } else if (clip.source_type === "browser_demo") {
     state.demoTime = clamped;
     drawDemoFrame(clip, state.demoTime);
+    el("cloud-seek").value = state.demoTime.toFixed(1);
+    el("cloud-time").textContent = `${fmtTime(state.demoTime)} / ${fmtTime(clip.duration)}`;
     if (autoPlay) {
       state.demoPlaying = true;
       state.demoLastTs = performance.now();
@@ -509,10 +564,10 @@ function seekClipRelative(relSec, autoPlay = false) {
     }
   } else if (clip.source_type === "browser_file") {
     el("clip-video").currentTime = clip.start + clamped;
-    if (autoPlay) el("clip-video").play();
+    if (autoPlay) el("clip-video").play().catch(() => {});
   } else {
     el("clip-video").currentTime = clamped;
-    if (autoPlay) el("clip-video").play();
+    if (autoPlay) el("clip-video").play().catch(() => {});
   }
   updateLiveOverlay();
 }
@@ -617,16 +672,18 @@ async function saveCaptions() {
     el("save-status").textContent = "Saved ✓";
     return;
   }
-  const res = await fetch(`/api/jobs/${state.jobId}/clips/${clip.clip_id}/captions`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      captions: clip.captions,
-      style: clip.style,
-    }),
-  });
-  if (res.ok) {
-    el("save-status").textContent = "Saved ✓";
+  try {
+    const res = await fetch(`/api/jobs/${state.jobId}/clips/${clip.clip_id}/captions`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        captions: clip.captions,
+        style: clip.style,
+      }),
+    });
+    el("save-status").textContent = res.ok ? "Saved ✓" : "Save failed";
+  } catch (_) {
+    el("save-status").textContent = "Save failed";
   }
 }
 
@@ -654,7 +711,6 @@ function escapeHtml(str) {
     .replaceAll('"', "&quot;");
 }
 
-// Client-side viral clip extraction for cloud mode uploads (zero 4.5MB Vercel limit!)
 async function analyzeFileInBrowser(file, targetClips, cropMode) {
   if (state.localBlobUrl) URL.revokeObjectURL(state.localBlobUrl);
   const blobUrl = URL.createObjectURL(file);
@@ -815,110 +871,123 @@ async function exportBrowserBurnedVideo(clip) {
   btn.disabled = true;
   label.textContent = "Rendering 9:16 Video...";
 
-  const canvas = document.createElement("canvas");
-  canvas.width = 720;
-  canvas.height = 1280;
-  const ctx = canvas.getContext("2d");
-
-  const mime =
-    ["video/mp4;codecs=avc1", "video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"].find((t) =>
-      MediaRecorder.isTypeSupported(t)
-    ) || "";
-  const ext = mime.startsWith("video/mp4") ? "mp4" : "webm";
-  const stream = canvas.captureStream(25);
   try {
-    if (clip.source_type === "browser_file") {
-      const vidStream = el("clip-video").captureStream ? el("clip-video").captureStream() : null;
-      if (vidStream) {
-        vidStream.getAudioTracks().forEach((tr) => stream.addTrack(tr));
+    const canvas = document.createElement("canvas");
+    canvas.width = 720;
+    canvas.height = 1280;
+    const ctx = canvas.getContext("2d");
+
+    const mime =
+      ["video/mp4;codecs=avc1", "video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"].find((t) =>
+        MediaRecorder.isTypeSupported(t)
+      ) || "";
+    const ext = mime.startsWith("video/mp4") ? "mp4" : "webm";
+    const stream = canvas.captureStream(25);
+    try {
+      if (clip.source_type === "browser_file") {
+        const vidStream = el("clip-video").captureStream ? el("clip-video").captureStream() : null;
+        if (vidStream) {
+          vidStream.getAudioTracks().forEach((tr) => stream.addTrack(tr));
+        }
       }
+    } catch (_) {}
+    const rec = mime
+      ? new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 3500000 })
+      : new MediaRecorder(stream);
+    const chunks = [];
+    rec.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) chunks.push(e.data);
+    };
+
+    const donePromise = new Promise((resolve) => {
+      rec.onstop = resolve;
+    });
+
+    if (clip.source_type === "browser_file") {
+      const srcVid = el("clip-video");
+      srcVid.pause();
+      if (Math.abs(srcVid.currentTime - clip.start) > 0.05) {
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, 600);
+          srcVid.addEventListener(
+            "seeked",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true }
+          );
+          srcVid.currentTime = clip.start;
+        });
+      }
+      rec.start();
+      await srcVid.play();
+      await new Promise((resolve) => {
+        const step = () => {
+          const rel = srcVid.currentTime - clip.start;
+          if (srcVid.currentTime >= clip.end || srcVid.ended || srcVid.paused) {
+            srcVid.pause();
+            rec.stop();
+            resolve();
+            return;
+          }
+          ctx.fillStyle = "#111111";
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          const vw = srcVid.videoWidth || 1280;
+          const vh = srcVid.videoHeight || 720;
+          if (clip.crop_mode === "blur_fit") {
+            const s = Math.min(canvas.width / vw, canvas.height / vh);
+            const dw = vw * s;
+            const dh = vh * s;
+            ctx.drawImage(srcVid, (canvas.width - dw) / 2, (canvas.height - dh) / 2, dw, dh);
+          } else {
+            const s = Math.max(canvas.width / vw, canvas.height / vh);
+            const dw = vw * s;
+            const dh = vh * s;
+            ctx.drawImage(srcVid, (canvas.width - dw) / 2, (canvas.height - dh) / 2, dw, dh);
+          }
+          drawCaptionOnCanvas(ctx, canvas.width, canvas.height, clip, rel);
+          requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      });
+    } else {
+      rec.start();
+      const totalMs = Math.min(15000, Math.max(2500, clip.duration * 1000));
+      const tStart = performance.now();
+      await new Promise((resolve) => {
+        const step = (now) => {
+          const elapsed = now - tStart;
+          if (elapsed >= totalMs) {
+            rec.stop();
+            resolve();
+            return;
+          }
+          const rel = elapsed / 1000;
+          const demoC = el("demo-canvas");
+          drawDemoFrame(clip, rel);
+          ctx.drawImage(demoC, 0, 0, canvas.width, canvas.height);
+          drawCaptionOnCanvas(ctx, canvas.width, canvas.height, clip, rel);
+          requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+      });
     }
-  } catch (_) {}
-  const rec = mime
-    ? new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 3500000 })
-    : new MediaRecorder(stream);
-  const chunks = [];
-  rec.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) chunks.push(e.data);
-  };
 
-  const donePromise = new Promise((resolve) => {
-    rec.onstop = resolve;
-  });
-
-  if (clip.source_type === "browser_file") {
-    const srcVid = el("clip-video");
-    srcVid.pause();
-    srcVid.currentTime = clip.start;
-    await new Promise((r) => {
-      srcVid.onseeked = r;
-    });
-    rec.start();
-    srcVid.play();
-    await new Promise((resolve) => {
-      const step = () => {
-        const rel = srcVid.currentTime - clip.start;
-        if (srcVid.currentTime >= clip.end || srcVid.ended || srcVid.paused) {
-          srcVid.pause();
-          rec.stop();
-          resolve();
-          return;
-        }
-        ctx.fillStyle = "#111111";
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        const vw = srcVid.videoWidth || 1280;
-        const vh = srcVid.videoHeight || 720;
-        if (clip.crop_mode === "blur_fit") {
-          const s = Math.min(canvas.width / vw, canvas.height / vh);
-          const dw = vw * s;
-          const dh = vh * s;
-          ctx.drawImage(srcVid, (canvas.width - dw) / 2, (canvas.height - dh) / 2, dw, dh);
-        } else {
-          const s = Math.max(canvas.width / vw, canvas.height / vh);
-          const dw = vw * s;
-          const dh = vh * s;
-          ctx.drawImage(srcVid, (canvas.width - dw) / 2, (canvas.height - dh) / 2, dw, dh);
-        }
-        drawCaptionOnCanvas(ctx, canvas.width, canvas.height, clip, rel);
-        requestAnimationFrame(step);
-      };
-      requestAnimationFrame(step);
-    });
-  } else {
-    // browser_demo export
-    rec.start();
-    const totalMs = Math.min(15000, Math.max(2500, clip.duration * 1000));
-    const tStart = performance.now();
-    await new Promise((resolve) => {
-      const step = (now) => {
-        const elapsed = now - tStart;
-        if (elapsed >= totalMs) {
-          rec.stop();
-          resolve();
-          return;
-        }
-        const rel = (elapsed / 1000);
-        const demoC = el("demo-canvas");
-        drawDemoFrame(clip, rel);
-        ctx.drawImage(demoC, 0, 0, canvas.width, canvas.height);
-        drawCaptionOnCanvas(ctx, canvas.width, canvas.height, clip, rel);
-        requestAnimationFrame(step);
-      };
-      requestAnimationFrame(step);
-    });
+    await donePromise;
+    const blob = new Blob(chunks, { type: mime || "video/webm" });
+    const dlUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = dlUrl;
+    a.download = `${clip.clip_id}_viral_9x16.${ext}`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(dlUrl), 4000);
+  } catch (err) {
+    showTrimStatus(err.message || "Export failed", true);
+  } finally {
+    btn.disabled = false;
+    label.textContent = "Export 9:16 Burned Video";
   }
-
-  await donePromise;
-  const blob = new Blob(chunks, { type: mime });
-  const dlUrl = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = dlUrl;
-  a.download = `${clip.clip_id}_viral_9x16.${ext}`;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(dlUrl), 4000);
-
-  btn.disabled = false;
-  label.textContent = "Export 9:16 Burned Video";
 }
 
 function downloadClientSrt(clip) {
@@ -950,42 +1019,57 @@ el("url-form").onsubmit = async (e) => {
   if (!url) return;
   el("analyze-btn").disabled = true;
   showBanner("Analyzing link & extracting highlights...", 0.25);
-  const res = await fetch("/api/jobs", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      url,
-      target_clips: Math.max(10, parseInt(el("clip-count").value, 10) || 10),
-      live_seconds: Math.min(120, Math.max(30, parseInt(el("live-seconds").value, 10) || 120)),
-      model_name: el("whisper-model").value,
-      crop_mode: el("crop-mode").value,
-    }),
-  });
-  const data = await res.json();
-  if (!res.ok) {
+  try {
+    const res = await fetch("/api/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url,
+        target_clips: Math.max(10, parseInt(el("clip-count").value, 10) || 10),
+        live_seconds: Math.min(120, Math.max(30, parseInt(el("live-seconds").value, 10) || 120)),
+        model_name: el("whisper-model").value,
+        crop_mode: el("crop-mode").value,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      el("analyze-btn").disabled = false;
+      showBanner("Invalid Request", 1, data.detail || "Failed to start job");
+      return;
+    }
+    if (data.status === "ready") {
+      openReadyJob(data);
+    } else {
+      pollJob(data.job_id);
+    }
+  } catch (err) {
     el("analyze-btn").disabled = false;
-    showBanner("Invalid Request", 1, data.detail || "Failed to start job");
-    return;
-  }
-  if (data.status === "ready") {
-    openReadyJob(data);
-  } else {
-    pollJob(data.job_id);
+    showBanner("Request Failed", 1, err.message || "Network error");
   }
 };
 
 el("demo-btn").onclick = async () => {
   el("analyze-btn").disabled = true;
   showBanner("Starting 2 min demo stream...", 0.25);
-  const res = await fetch(
-    `/api/jobs/demo?target_clips=${Math.max(10, parseInt(el("clip-count").value, 10) || 10)}&model_name=${el("whisper-model").value}&crop_mode=${el("crop-mode").value}`,
-    { method: "POST" }
-  );
-  const data = await res.json();
-  if (data.status === "ready") {
-    openReadyJob(data);
-  } else {
-    pollJob(data.job_id);
+  try {
+    const res = await fetch(
+      `/api/jobs/demo?target_clips=${Math.max(10, parseInt(el("clip-count").value, 10) || 10)}&model_name=${el("whisper-model").value}&crop_mode=${el("crop-mode").value}`,
+      { method: "POST" }
+    );
+    const data = await res.json();
+    if (!res.ok) {
+      el("analyze-btn").disabled = false;
+      showBanner("Demo Error", 1, data.detail || "Failed to start demo");
+      return;
+    }
+    if (data.status === "ready") {
+      openReadyJob(data);
+    } else {
+      pollJob(data.job_id);
+    }
+  } catch (err) {
+    el("analyze-btn").disabled = false;
+    showBanner("Demo Error", 1, err.message || "Network error");
   }
 };
 
@@ -1008,19 +1092,24 @@ el("upload-input").onchange = async (e) => {
 
   el("analyze-btn").disabled = true;
   showBanner(`Uploading ${file.name}...`, 0.05);
-  const fd = new FormData();
-  fd.append("file", file);
-  fd.append("target_clips", String(targetClips));
-  fd.append("model_name", el("whisper-model").value);
-  fd.append("crop_mode", cropMode);
-  const res = await fetch("/api/jobs/upload", { method: "POST", body: fd });
-  const data = await res.json();
-  if (!res.ok) {
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("target_clips", String(targetClips));
+    fd.append("model_name", el("whisper-model").value);
+    fd.append("crop_mode", cropMode);
+    const res = await fetch("/api/jobs/upload", { method: "POST", body: fd });
+    const data = await res.json();
+    if (!res.ok) {
+      el("analyze-btn").disabled = false;
+      showBanner("Upload Error", 1, data.detail || "Upload failed");
+      return;
+    }
+    pollJob(data.job_id);
+  } catch (err) {
     el("analyze-btn").disabled = false;
-    showBanner("Upload Error", 1, data.detail || "Upload failed");
-    return;
+    showBanner("Upload Error", 1, err.message || "Upload failed");
   }
-  pollJob(data.job_id);
 };
 
 el("recent-jobs").onchange = (e) => {
@@ -1041,6 +1130,19 @@ el("cloud-play-btn").onclick = () => {
     state.demoPlaying = !state.demoPlaying;
     state.demoLastTs = performance.now();
     el("cloud-play-btn").textContent = state.demoPlaying ? "Pause" : "Play";
+  }
+};
+
+el("yt-mute-btn").onclick = () => {
+  if (!state.ytPlayer || !state.ytReady) return;
+  if (state.ytMuted) {
+    state.ytPlayer.unMute();
+    state.ytMuted = false;
+    el("yt-mute-btn").textContent = "Mute";
+  } else {
+    state.ytPlayer.mute();
+    state.ytMuted = true;
+    el("yt-mute-btn").textContent = "Unmute";
   }
 };
 
@@ -1081,40 +1183,109 @@ el("add-cue-btn").onclick = () => {
 
 el("save-captions-btn").onclick = saveCaptions;
 
+el("set-in-btn").onclick = () => {
+  const clip = getSelectedClip();
+  if (!clip) return;
+  const rel = getActivePlaybackTime();
+  const absStart = Number((clip.start + rel).toFixed(1));
+  const currentEnd = parseFloat(el("trim-end").value) || clip.end;
+  if (absStart >= currentEnd - 1.0) {
+    showTrimStatus("Start must stay 1s before End", true);
+    return;
+  }
+  el("trim-start").value = absStart;
+  showTrimStatus("In point marked");
+};
+
+el("set-out-btn").onclick = () => {
+  const clip = getSelectedClip();
+  if (!clip) return;
+  const rel = getActivePlaybackTime();
+  const absEnd = Number((clip.start + rel).toFixed(1));
+  const currentStart = parseFloat(el("trim-start").value) || clip.start;
+  if (absEnd <= currentStart + 1.0) {
+    showTrimStatus("End must be >= 1s after Start", true);
+    return;
+  }
+  el("trim-end").value = absEnd;
+  showTrimStatus("Out point marked");
+};
+
 el("apply-trim-btn").onclick = async () => {
   const clip = getSelectedClip();
   if (!clip) return;
   const st = parseFloat(el("trim-start").value);
   const en = parseFloat(el("trim-end").value);
   const crop = el("clip-crop-mode").value;
+  const maxSrcDur = (state.job && state.job.video && state.job.video.duration) || 3600;
+
+  if (!Number.isFinite(st) || !Number.isFinite(en) || st < 0) {
+    showTrimStatus("Enter valid start/end times", true);
+    return;
+  }
+  if (en <= st + 1.0 || en - st > 120.0) {
+    showTrimStatus("Duration must be 1s–120s", true);
+    return;
+  }
+  const clampedEn = Math.min(en, maxSrcDur > 2 ? maxSrcDur : en);
+  if (clampedEn <= st + 1.0) {
+    showTrimStatus("End exceeds video duration", true);
+    return;
+  }
+
   if (!state.localMedia) {
-    if (en <= st + 1 || en - st > 120) {
-      alert("Clip duration must be between 1s and 120s (2 min).");
-      return;
+    const delta = st - clip.start;
+    const newDur = Number((clampedEn - st).toFixed(2));
+    if (Math.abs(delta) > 0.01) {
+      clip.captions = (clip.captions || [])
+        .map((c) => ({
+          ...c,
+          start: Number(Math.max(0, c.start - delta).toFixed(2)),
+          end: Number(Math.min(newDur, c.end - delta).toFixed(2)),
+        }))
+        .filter((c) => c.end > c.start + 0.05);
     }
     clip.start = Number(st.toFixed(2));
-    clip.end = Number(en.toFixed(2));
-    clip.duration = Number((en - st).toFixed(2));
+    clip.end = Number(clampedEn.toFixed(2));
+    clip.duration = newDur;
     clip.crop_mode = crop;
     persistLocalJob();
     selectClip(clip.clip_id);
+    if (clip.source_type !== "browser_file") {
+      try {
+        await fetch(`/api/jobs/${state.jobId}/clips/${clip.clip_id}/trim`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ start: clip.start, end: clip.end, crop_mode: crop }),
+        });
+      } catch (_) {}
+    }
+    showTrimStatus("Updated ✓");
     return;
   }
 
   el("apply-trim-btn").disabled = true;
   el("apply-trim-btn").textContent = "Applying...";
-  const res = await fetch(`/api/jobs/${state.jobId}/clips/${clip.clip_id}/trim`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ start: st, end: en, crop_mode: crop }),
-  });
-  el("apply-trim-btn").disabled = false;
-  el("apply-trim-btn").textContent = "Apply";
-  if (res.ok) {
-    const updated = await res.json();
-    const idx = state.job.clips.findIndex((c) => c.clip_id === updated.clip_id);
-    if (idx >= 0) state.job.clips[idx] = updated;
-    selectClip(updated.clip_id);
+  try {
+    const res = await fetch(`/api/jobs/${state.jobId}/clips/${clip.clip_id}/trim`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ start: st, end: clampedEn, crop_mode: crop }),
+    });
+    const payload = await res.json();
+    if (!res.ok) {
+      showTrimStatus(payload.detail || "Trim failed", true);
+      return;
+    }
+    const idx = state.job.clips.findIndex((c) => c.clip_id === payload.clip_id);
+    if (idx >= 0) state.job.clips[idx] = payload;
+    selectClip(payload.clip_id);
+    showTrimStatus("Updated ✓");
+  } catch (err) {
+    showTrimStatus(err.message || "Trim failed", true);
+  } finally {
+    el("apply-trim-btn").disabled = false;
+    el("apply-trim-btn").textContent = "Apply";
   }
 };
 
@@ -1148,11 +1319,19 @@ el("export-clip-btn").onclick = async () => {
   const label = btn.querySelector("span") || btn;
   btn.disabled = true;
   label.textContent = "Encoding 1080p MP4...";
-  const res = await fetch(`/api/jobs/${state.jobId}/clips/${clip.clip_id}/export`, { method: "POST" });
-  btn.disabled = false;
-  label.textContent = "Export 1080p Vertical MP4";
-  if (res.ok) {
+  try {
+    const res = await fetch(`/api/jobs/${state.jobId}/clips/${clip.clip_id}/export`, { method: "POST" });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showTrimStatus(err.detail || "Export failed", true);
+      return;
+    }
     window.location.href = `/api/jobs/${state.jobId}/clips/${clip.clip_id}/download`;
+  } catch (err) {
+    showTrimStatus(err.message || "Export failed", true);
+  } finally {
+    btn.disabled = false;
+    label.textContent = "Export 1080p Vertical MP4";
   }
 };
 
@@ -1166,12 +1345,20 @@ el("export-all-btn").onclick = async () => {
   const btn = el("export-all-btn");
   btn.disabled = true;
   btn.textContent = "Exporting...";
-  const res = await fetch(`/api/jobs/${state.jobId}/export-all`, { method: "POST" });
-  btn.disabled = false;
-  btn.textContent = "Export All";
-  if (res.ok) {
-    const data = await res.json();
-    alert(`Exported ${data.exported_count} vertical 1080x1920 MP4 clips into jobs/${state.jobId}/exports/`);
+  try {
+    const res = await fetch(`/api/jobs/${state.jobId}/export-all`, { method: "POST" });
+    if (res.ok) {
+      const data = await res.json();
+      alert(`Exported ${data.exported_count} vertical 1080x1920 MP4 clips into jobs/${state.jobId}/exports/`);
+    } else {
+      const err = await res.json().catch(() => ({}));
+      alert(err.detail || "Batch export failed");
+    }
+  } catch (err) {
+    alert(err.message || "Batch export failed");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Export All";
   }
 };
 
