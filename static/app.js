@@ -24,6 +24,9 @@ const state = {
   demoTime: 0,
   demoLastTs: 0,
   localBlobUrl: null,
+  browserAudio16k: null,
+  browserAsr: null,
+  browserAsrLoading: false,
 };
 
 const el = (id) => document.getElementById(id);
@@ -711,6 +714,159 @@ function escapeHtml(str) {
     .replaceAll('"', "&quot;");
 }
 
+function showCaptionStatus(msg, autoHideMs = 0) {
+  const box = el("caption-gen-status");
+  if (!box) return;
+  if (!msg) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.textContent = msg;
+  box.classList.remove("hidden");
+  if (autoHideMs > 0) {
+    setTimeout(() => box.classList.add("hidden"), autoHideMs);
+  }
+}
+
+function resampleTo16kMono(audioBuffer) {
+  const ch0 = audioBuffer.getChannelData(0);
+  const srcSr = audioBuffer.sampleRate;
+  if (srcSr === 16000) return new Float32Array(ch0);
+  const outLen = Math.max(1, Math.floor((ch0.length * 16000) / srcSr));
+  const out = new Float32Array(outLen);
+  const ratio = srcSr / 16000;
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const i0 = Math.floor(pos);
+    const i1 = Math.min(ch0.length - 1, i0 + 1);
+    const frac = pos - i0;
+    out[i] = ch0[i0] * (1 - frac) + ch0[i1] * frac;
+  }
+  return out;
+}
+
+function detectSpeechSlots(samples16k, clipStart, clipEnd) {
+  const dur = Math.max(1, clipEnd - clipStart);
+  if (!samples16k || samples16k.length < 16000) {
+    return [{ id: "cue-1", start: 0.2, end: Number(Math.min(dur, 2.8).toFixed(2)), text: "Type or auto-detect caption" }];
+  }
+  const win = 8000; // 0.5s bins
+  const i0 = Math.max(0, Math.floor(clipStart * 16000));
+  const i1 = Math.min(samples16k.length, Math.floor(clipEnd * 16000));
+  const bins = [];
+  for (let p = i0; p < i1; p += win) {
+    const e = Math.min(i1, p + win);
+    let sum = 0;
+    for (let k = p; k < e; k++) sum += samples16k[k] * samples16k[k];
+    bins.push(Math.sqrt(sum / Math.max(1, e - p)));
+  }
+  const sorted = [...bins].sort((a, b) => a - b);
+  const thresh = Math.max(0.012, (sorted[Math.floor(sorted.length * 0.35)] || 0.01) * 1.45);
+  const cues = [];
+  let segStart = null;
+  for (let b = 0; b < bins.length; b++) {
+    const t = b * 0.5;
+    if (bins[b] >= thresh && segStart === null) {
+      segStart = t;
+    } else if ((bins[b] < thresh || t - segStart >= 2.6) && segStart !== null) {
+      const en = Math.min(dur, Math.max(segStart + 0.7, t));
+      cues.push({ id: `cue-${cues.length + 1}`, start: Number(segStart.toFixed(2)), end: Number(en.toFixed(2)), text: "Transcribing speech..." });
+      segStart = bins[b] >= thresh ? t : null;
+    }
+  }
+  if (segStart !== null) {
+    cues.push({ id: `cue-${cues.length + 1}`, start: Number(segStart.toFixed(2)), end: Number(dur.toFixed(2)), text: "Transcribing speech..." });
+  }
+  return cues.length ? cues : [{ id: "cue-1", start: 0.2, end: Number(Math.min(dur, 2.8).toFixed(2)), text: "Transcribing speech..." }];
+}
+
+async function getBrowserWhisper() {
+  if (state.browserAsr) return state.browserAsr;
+  if (state.browserAsrLoading) {
+    while (state.browserAsrLoading) await new Promise((r) => setTimeout(r, 150));
+    return state.browserAsr;
+  }
+  state.browserAsrLoading = true;
+  try {
+    showCaptionStatus("Loading browser Whisper model (~40MB first run)...");
+    const { pipeline } = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.0");
+    state.browserAsr = await pipeline("automatic-speech-recognition", "Xenova/whisper-tiny", { dtype: "q8" });
+    return state.browserAsr;
+  } finally {
+    state.browserAsrLoading = false;
+  }
+}
+
+function chunksToCaptionCues(chunks, clipDuration) {
+  const cues = [];
+  let buf = [];
+  let curStart = null;
+  for (const ch of chunks || []) {
+    const text = (ch.text || "").trim();
+    if (!text) continue;
+    const ts = Array.isArray(ch.timestamp) ? ch.timestamp : [0, 0];
+    const s0 = Math.max(0, Number(ts[0] ?? 0));
+    const s1 = Math.min(clipDuration, Number(ts[1] ?? s0 + 0.6));
+    if (curStart === null) curStart = s0;
+    buf.push(text);
+    const joined = buf.join(" ").replace(/\s+/g, " ").trim();
+    if (buf.length >= 4 || joined.length >= 26 || /[.!?]$/.test(text)) {
+      cues.push({ id: `cue-${cues.length + 1}`, start: Number(curStart.toFixed(2)), end: Number(Math.max(curStart + 0.35, s1).toFixed(2)), text: joined });
+      buf = [];
+      curStart = null;
+    }
+  }
+  if (buf.length && curStart !== null) {
+    cues.push({ id: `cue-${cues.length + 1}`, start: Number(curStart.toFixed(2)), end: Number(Math.min(clipDuration, curStart + 2.0).toFixed(2)), text: buf.join(" ").trim() });
+  }
+  return cues;
+}
+
+async function transcribeBrowserClip(clip, asr) {
+  if (!state.browserAudio16k) return false;
+  const i0 = Math.max(0, Math.floor(clip.start * 16000));
+  const i1 = Math.min(state.browserAudio16k.length, Math.floor(clip.end * 16000));
+  if (i1 - i0 < 8000) return false;
+  const slice = state.browserAudio16k.slice(i0, i1);
+  const res = await asr(slice, { return_timestamps: "word", chunk_length_s: 30 });
+  let cues = chunksToCaptionCues(res.chunks, clip.duration);
+  if (!cues.length && res.text && res.text.trim()) {
+    cues = [{ id: "cue-1", start: 0.2, end: Number(Math.min(clip.duration, 3.5).toFixed(2)), text: res.text.trim() }];
+  }
+  if (cues.length) {
+    clip.captions = cues;
+    clip.hook_text = cues[0].text;
+    clip.title = `#${clip.rank} · ${cues[0].text.slice(0, 40)}`;
+    return true;
+  }
+  return false;
+}
+
+async function autoTranscribeUploadedClips(clips) {
+  try {
+    const asr = await getBrowserWhisper();
+    if (!asr) return;
+    for (let i = 0; i < clips.length; i++) {
+      showCaptionStatus(`Auto-captioning clip ${i + 1}/${clips.length}...`);
+      const ok = await transcribeBrowserClip(clips[i], asr);
+      if (ok && state.selectedClipId === clips[i].clip_id) {
+        el("active-clip-title").textContent = clips[i].title;
+        renderCueEditor();
+        updateLiveOverlay();
+      }
+      renderClipsList();
+    }
+    persistLocalJob();
+    showCaptionStatus("Auto-captions ready ✓", 3000);
+  } catch (_) {
+    for (const c of clips) {
+      c.captions = c.captions.map((q) => (q.text === "Transcribing speech..." ? { ...q, text: "Edit spoken caption" } : q));
+    }
+    renderCueEditor();
+    showCaptionStatus("Timed cues ready (click Auto-Detect or edit below)", 4000);
+  }
+}
+
 async function analyzeFileInBrowser(file, targetClips, cropMode) {
   if (state.localBlobUrl) URL.revokeObjectURL(state.localBlobUrl);
   const blobUrl = URL.createObjectURL(file);
@@ -729,10 +885,12 @@ async function analyzeFileInBrowser(file, targetClips, cropMode) {
   showBanner("Analyzing audio energy peaks in browser...", 0.55);
   const nSec = Math.max(1, Math.ceil(duration));
   const energy = new Float32Array(nSec);
+  state.browserAudio16k = null;
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     const ctx = new AudioCtx();
     const buf = await ctx.decodeAudioData(await file.arrayBuffer());
+    state.browserAudio16k = resampleTo16kMono(buf);
     const ch = buf.getChannelData(0);
     const sr = buf.sampleRate;
     for (let s = 0; s < nSec; s++) {
@@ -807,9 +965,7 @@ async function analyzeFileInBrowser(file, targetClips, cropMode) {
       crop_mode: cropMode,
       source_type: "browser_file",
       preview_url: blobUrl,
-      captions: [
-        { id: "cue-1", start: 0.2, end: Number(Math.min(dur, 2.8).toFixed(2)), text: "Add or edit your hook caption here" },
-      ],
+      captions: detectSpeechSlots(state.browserAudio16k, p.st, p.en),
       style: { preset: "viral_bold", font_size: 68, primary_color: "#FFFFFF", highlight_color: "#FFE59A", position: "bottom", uppercase: true },
     };
   });
@@ -823,6 +979,7 @@ async function analyzeFileInBrowser(file, targetClips, cropMode) {
     video: { title: file.name, duration },
     clips,
   });
+  autoTranscribeUploadedClips(clips);
 }
 
 function drawCaptionOnCanvas(ctx, w, h, clip, relT) {
@@ -1182,6 +1339,58 @@ el("add-cue-btn").onclick = () => {
 };
 
 el("save-captions-btn").onclick = saveCaptions;
+
+el("auto-caption-btn").onclick = async () => {
+  const clip = getSelectedClip();
+  if (!clip) return;
+  const btn = el("auto-caption-btn");
+  btn.disabled = true;
+  btn.textContent = "Detecting...";
+  try {
+    if (clip.source_type === "browser_file") {
+      const asr = await getBrowserWhisper();
+      const ok = asr ? await transcribeBrowserClip(clip, asr) : false;
+      if (ok) {
+        el("active-clip-title").textContent = clip.title;
+        renderClipsList();
+        renderCueEditor();
+        updateLiveOverlay();
+        persistLocalJob();
+        showCaptionStatus("Auto-captions detected ✓", 2500);
+      } else {
+        showCaptionStatus("No speech detected in clip window", 3000);
+      }
+    } else {
+      showCaptionStatus("Running Whisper caption detection...");
+      const res = await fetch(`/api/jobs/${state.jobId}/clips/${clip.clip_id}/transcribe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model_name: el("whisper-model").value || "tiny",
+          source_url: (state.job && state.job.source_url) || "",
+          start: clip.start,
+          end: clip.end,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showCaptionStatus(data.detail || "Auto-detect unavailable for this clip", 3500);
+      } else {
+        clip.captions = data.captions || [];
+        renderClipsList();
+        renderCueEditor();
+        updateLiveOverlay();
+        persistLocalJob();
+        showCaptionStatus(`Detected ${clip.captions.length} cues ✓`, 2500);
+      }
+    }
+  } catch (err) {
+    showCaptionStatus(err.message || "Caption detection failed", 3500);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Auto-Detect";
+  }
+};
 
 el("set-in-btn").onclick = () => {
   const clip = getSelectedClip();

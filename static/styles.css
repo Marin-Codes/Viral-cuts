@@ -488,8 +488,18 @@ input.switch::after {
 input.switch:checked { background: var(--mint); border-color: transparent; }
 input.switch:checked::after { transform: translateX(20px); }
 
-.cue-toolbar { display: flex; gap: 0.45rem; padding: 0.55rem 1rem 0.35rem; }
-.cue-toolbar button { flex: 1; padding: 0.42rem 0.6rem; font-size: 0.74rem; }
+.cue-toolbar { display: flex; gap: 0.4rem; padding: 0.55rem 1rem 0.35rem; }
+.cue-toolbar button { flex: 1; padding: 0.42rem 0.5rem; font-size: 0.74rem; }
+.caption-gen-status {
+  margin: 0.15rem 1rem 0.25rem;
+  padding: 0.35rem 0.65rem;
+  border-radius: 999px;
+  background: var(--yellow);
+  color: var(--ink);
+  font-size: 0.71rem;
+  font-weight: 600;
+  text-align: center;
+}
 
 .cue-list {
   flex: 1; min-height: 0; overflow-y: auto;

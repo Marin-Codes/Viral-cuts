@@ -210,6 +210,10 @@ def transcribe_audio_slice(
     """Run Whisper with word timestamps on an audio slice and return word dicts."""
     if len(audio) < sr * 0.5:
         return []
+    peak = float(np.max(np.abs(audio)))
+    if 1e-4 < peak < 0.45:
+        audio = (audio * (0.7 / peak)).astype(np.float32)
+
     model = get_whisper_model(model_name)
     with _WHISPER_LOCK:
         res = model.transcribe(
@@ -219,6 +223,17 @@ def transcribe_audio_slice(
             verbose=False,
             condition_on_previous_text=False,
         )
+        rms = float(np.sqrt(np.mean(audio * audio)))
+        if not (res.get("segments") or []) and rms > 0.005:
+            res = model.transcribe(
+                audio,
+                word_timestamps=True,
+                fp16=False,
+                verbose=False,
+                condition_on_previous_text=False,
+                no_speech_threshold=0.9,
+                logprob_threshold=-2.0,
+            )
     words: list[dict] = []
     for seg in res.get("segments") or []:
         seg_words = seg.get("words") or []

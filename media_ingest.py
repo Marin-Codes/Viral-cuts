@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.cookiejar
 import json
 import os
 import re
@@ -148,18 +149,35 @@ def probe_video(path: str, title: Optional[str] = None) -> VideoInfo:
 def inspect_url(url: str) -> dict:
     """Fetch video/live-stream metadata via yt-dlp without downloading media."""
     ffmpeg = ensure_ffmpeg()
-    ydl_opts: dict = {
+    base_opts: dict = {
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
+        "ignore_no_formats_error": True,
         "socket_timeout": 12,
         "extractor_retries": 1,
     }
     if ffmpeg:
-        ydl_opts["ffmpeg_location"] = ffmpeg
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+        base_opts["ffmpeg_location"] = ffmpeg
+
+    attempts = [
+        {**base_opts, "extractor_args": {"youtube": {"player_client": ["android_vr", "web"]}}},
+        base_opts,
+    ]
+    info = None
+    last_exc = None
+    for opts in attempts:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if info:
+                break
+        except Exception as exc:
+            last_exc = exc
+    if not info:
+        raise last_exc or RuntimeError("Failed to inspect URL metadata.")
+
     if "entries" in info and info["entries"]:
         info = next((e for e in info["entries"] if e), info["entries"][0])
     return {
@@ -177,11 +195,15 @@ def inspect_url(url: str) -> dict:
     }
 
 
-def _parse_json3_words(json3_url: str) -> tuple[list[dict], list[dict]]:
+def _parse_json3_words(json3_url: str, opener: Optional[urllib.request.OpenerDirector] = None) -> tuple[list[dict], list[dict]]:
     """Fetch YouTube JSON3 captions and return (cue_list, word_list)."""
     req = urllib.request.Request(json3_url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+    open_fn = opener.open if opener else urllib.request.urlopen
+    with open_fn(req, timeout=10) as resp:
+        raw_body = resp.read().decode("utf-8", errors="ignore").strip()
+    if not raw_body:
+        return [], []
+    payload = json.loads(raw_body)
 
     cues: list[dict] = []
     words: list[dict] = []
@@ -209,21 +231,96 @@ def _parse_json3_words(json3_url: str) -> tuple[list[dict], list[dict]]:
     return cues, words
 
 
+def _parse_ts_sec(ts: str) -> float:
+    parts = ts.replace(",", ".").split(":")
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + float(parts[1])
+    return 0.0
+
+
+def _parse_vtt_or_srt_words(sub_url: str, opener: Optional[urllib.request.OpenerDirector] = None) -> tuple[list[dict], list[dict]]:
+    """Parse VTT or SRT subtitle text into (cue_list, word_list)."""
+    req = urllib.request.Request(sub_url, headers={"User-Agent": "Mozilla/5.0"})
+    open_fn = opener.open if opener else urllib.request.urlopen
+    with open_fn(req, timeout=10) as resp:
+        text = resp.read().decode("utf-8", errors="ignore")
+    if not text.strip():
+        return [], []
+
+    cues: list[dict] = []
+    words: list[dict] = []
+    blocks = re.split(r"\r?\n\r?\n", text)
+    ts_re = re.compile(r"(\d{1,2}:?\d{2}:\d{2}[.,]\d{3})\s*-->\s*(\d{1,2}:?\d{2}:\d{2}[.,]\d{3})")
+    for blk in blocks:
+        lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+        m_idx = next((i for i, ln in enumerate(lines) if ts_re.search(ln)), None)
+        if m_idx is None:
+            continue
+        m = ts_re.search(lines[m_idx])
+        s0 = _parse_ts_sec(m.group(1))
+        s1 = max(s0 + 0.25, _parse_ts_sec(m.group(2)))
+        body = " ".join(lines[m_idx + 1 :])
+        body = re.sub(r"<[^>]+>", " ", body)
+        body = re.sub(r"\s+", " ", body).strip()
+        if not body:
+            continue
+        if cues and body == cues[-1]["text"] and abs(s0 - cues[-1]["start"]) < 0.6:
+            continue
+        cues.append({"start": s0, "end": s1, "text": body})
+        toks = body.split()
+        step = (s1 - s0) / max(1, len(toks))
+        for i, tok in enumerate(toks):
+            words.append({"start": round(s0 + i * step, 3), "end": round(s0 + (i + 1) * step, 3), "word": tok})
+    return cues, words
+
+
+def _rank_caption_langs(bucket: dict) -> list[str]:
+    """Order language keys preferring English variants first, then original tracks."""
+    keys = list(bucket.keys())
+    def _key_prio(k: str) -> tuple[int, int, str]:
+        kl = k.lower()
+        if kl in ("en", "en-orig"):
+            return (0, len(k), k)
+        if kl.startswith("en-") or kl.startswith("en_"):
+            return (1, len(k), k)
+        if "-" not in kl and "_" not in kl:
+            return (2, len(k), k)
+        return (3, len(k), k)
+    return sorted(keys, key=_key_prio)
+
+
 def _extract_yt_subtitles(info: dict) -> tuple[list[dict], list[dict]]:
-    """Extract subtitle cues & word-level timing from yt-dlp info if English JSON3 exists."""
+    """Extract subtitle cues & word-level timing across any available language and format."""
     for bucket in (info.get("subtitles") or {}, info.get("automatic_captions") or {}):
-        for lang in ("en", "en-US", "en-orig", "en-GB"):
+        for lang in _rank_caption_langs(bucket):
             tracks = bucket.get(lang) or []
-            json3 = next((t for t in tracks if t.get("ext") == "json3" and t.get("url")), None)
-            if not json3:
-                continue
-            try:
-                cues, words = _parse_json3_words(json3["url"])
-                if cues:
-                    return cues, words
-            except Exception:
-                return [], []
+            for ext in ("json3", "vtt", "srt"):
+                track = next((t for t in tracks if t.get("ext") == ext and t.get("url")), None)
+                if not track:
+                    continue
+                try:
+                    if ext == "json3":
+                        cues, words = _parse_json3_words(track["url"])
+                    else:
+                        cues, words = _parse_vtt_or_srt_words(track["url"])
+                    if cues or words:
+                        return cues, words
+                except Exception:
+                    continue
     return [], []
+
+
+def _decode_json_field(html: str, needle: str):
+    idx = html.find(needle)
+    if idx < 0:
+        return None
+    try:
+        val, _ = json.JSONDecoder().raw_decode(html, idx + len(needle))
+        return val
+    except Exception:
+        return None
 
 
 def _youtube_oembed_and_page(url: str, video_id: str) -> dict:
@@ -234,6 +331,8 @@ def _youtube_oembed_and_page(url: str, video_id: str) -> dict:
     duration = 0.0
     is_live = "/live/" in url.lower()
     word_subs: list[dict] = []
+    cues: list[dict] = []
+    heatmap: list[dict] = []
 
     try:
         oembed_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(url, safe='')}&format=json"
@@ -247,28 +346,34 @@ def _youtube_oembed_and_page(url: str, video_id: str) -> dict:
         pass
 
     try:
+        cj = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+        ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         watch_url = f"https://www.youtube.com/watch?v={video_id}&hl=en"
-        req = urllib.request.Request(
-            watch_url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
-        )
-        with urllib.request.urlopen(req, timeout=7) as resp:
+        with opener.open(urllib.request.Request(watch_url, headers={"User-Agent": ua}), timeout=8) as resp:
             html = resp.read().decode("utf-8", errors="ignore")
+
         len_m = re.search(r'"lengthSeconds":"(\d+)"', html)
         if len_m:
             duration = float(int(len_m.group(1)))
         if '"isLiveNow":true' in html or '"isLive":true' in html:
             is_live = True
-        cap_m = re.search(r'"captionTracks":(\[.*?\])', html)
-        if cap_m:
-            tracks = json.loads(cap_m.group(1))
+
+        tracks = _decode_json_field(html, '"captionTracks":')
+        if isinstance(tracks, list) and tracks:
             en_track = next(
                 (t for t in tracks if str(t.get("languageCode", "")).startswith("en") and t.get("baseUrl")),
-                tracks[0] if tracks else None,
+                tracks[0],
             )
             if en_track and en_track.get("baseUrl"):
                 base_u = en_track["baseUrl"].replace("\\u0026", "&")
-                _, word_subs = _parse_json3_words(f"{base_u}&fmt=json3")
+                for fmt_arg, parser in (("&fmt=json3", _parse_json3_words), ("&fmt=vtt", _parse_vtt_or_srt_words)):
+                    try:
+                        cues, word_subs = parser(f"{base_u}{fmt_arg}", opener=opener)
+                        if cues or word_subs:
+                            break
+                    except Exception:
+                        continue
     except Exception:
         pass
 
@@ -280,10 +385,10 @@ def _youtube_oembed_and_page(url: str, video_id: str) -> dict:
         "uploader": uploader,
         "thumbnail": thumbnail,
         "webpage_url": url,
-        "heatmap": [],
+        "heatmap": heatmap,
         "chapters": [],
         "word_subs": word_subs,
-        "cues": [],
+        "cues": cues,
         "direct_stream_url": "",
         "youtube_id": video_id,
     }

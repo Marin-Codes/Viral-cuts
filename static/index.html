@@ -5,7 +5,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ViralCuts — Vertical Clip Studio</title>
-  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <link rel="stylesheet" href="/static/styles.css?v=9" />
 </head>
 
 <body>
@@ -235,9 +235,11 @@
       </div>
 
       <div class="cue-toolbar">
-        <button id="add-cue-btn" class="btn-secondary" type="button">+ Cue at Playhead</button>
+        <button id="auto-caption-btn" class="btn-ghost" type="button" title="Auto-detect spoken captions for this clip">Auto-Detect</button>
+        <button id="add-cue-btn" class="btn-secondary" type="button">+ Cue</button>
         <button id="save-captions-btn" class="btn-secondary" type="button">Save</button>
       </div>
+      <p id="caption-gen-status" class="caption-gen-status hidden"></p>
 
       <div id="cue-list" class="cue-list"></div>
 
@@ -254,7 +256,7 @@
     </aside>
   </main>
 
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 
 </html>

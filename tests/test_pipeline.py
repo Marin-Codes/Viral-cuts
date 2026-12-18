@@ -63,6 +63,14 @@ def test_pipeline_components(tmp: Path) -> None:
     srt_file = vr.write_srt(sample_clip.captions, tmp / "test.srt")
     assert srt_file.exists() and "-->" in srt_file.read_text(encoding="utf-8")
 
+    # Verify multi-language & VTT subtitle extraction helpers
+    assert mi._rank_caption_langs({"es": [], "en-eEY6OEpapPo": [], "hi": []})[0] == "en-eEY6OEpapPo"
+    vtt_sample = "WEBVTT\n\n00:00:01.000 --> 00:00:03.200\n<c>Hello</c> viral world!\n"
+    vtt_tmp = tmp / "sample.vtt"
+    vtt_tmp.write_text(vtt_sample, encoding="utf-8")
+    v_cues, v_words = mi._parse_vtt_or_srt_words(vtt_tmp.as_uri())
+    assert len(v_cues) == 1 and len(v_words) == 3 and v_words[0]["word"] == "Hello"
+
     # Verify minimum 30s live-cap stream still yields >= 10 clips cleanly
     short_path = tmp / "demo_30s.mp4"
     short_info = mi.generate_demo_video(short_path, duration=30)
@@ -125,7 +133,7 @@ def test_live_http_server(tmp: Path) -> None:
             html = resp.read().decode("utf-8")
             assert "Caption Editing Section" in html and "ViralCuts" in html
             assert 'value="30"' in html and 'value="120"' in html and "2 min" in html
-            assert "set-in-btn" in html and "set-out-btn" in html and "yt-mute-btn" in html
+            assert "set-in-btn" in html and "set-out-btn" in html and "yt-mute-btn" in html and "auto-caption-btn" in html
 
         try:
             _http_json(f"{base}/api/jobs", method="POST", payload={"url": "not-a-url"})
@@ -212,6 +220,14 @@ def test_live_http_server(tmp: Path) -> None:
         with _urlopen(f"{base}/api/jobs/{created_job_id}/clips/{clip_id}/captions.srt", timeout=10) as resp:
             srt_text = resp.read().decode("utf-8")
             assert "EDITED VIRAL HOOK" in srt_text
+
+        # Verify on-demand per-clip Whisper re-transcription endpoint
+        re_cap = _http_json(
+            f"{base}/api/jobs/{created_job_id}/clips/{clip_id}/transcribe",
+            method="POST",
+            payload={"model_name": "tiny"},
+        )
+        assert re_cap["clip_id"] == clip_id and isinstance(re_cap["captions"], list)
         print("LIVE HTTP SERVER TESTS PASSED!")
     finally:
         proc.terminate()

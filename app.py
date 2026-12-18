@@ -31,9 +31,12 @@ from video_renderer import CaptionStyle, format_srt_text, render_clip, write_srt
 from viral_detector import (
     CaptionCue,
     ViralClip,
+    build_caption_cues,
     detect_viral_clips,
     detect_viral_clips_cloud,
+    extract_audio_pcm,
     has_whisper_stack,
+    transcribe_audio_slice,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -99,6 +102,13 @@ class TrimClipRequest(BaseModel):
 class StatelessSrtRequest(BaseModel):
     clip_id: str = "clip-01"
     captions: list[CaptionCuePayload]
+
+
+class TranscribeClipRequest(BaseModel):
+    model_name: Literal["tiny", "base"] = "tiny"
+    source_url: str = ""
+    start: Optional[float] = None
+    end: Optional[float] = None
 
 
 def _save_job(job: dict) -> None:
@@ -731,6 +741,63 @@ def export_stateless_srt(req: StatelessSrtRequest) -> Response:
         media_type="application/x-subrip",
         headers={"Content-Disposition": f'attachment; filename="{req.clip_id}.srt"'},
     )
+
+
+@app.post("/api/jobs/{job_id}/clips/{clip_id}/transcribe")
+def transcribe_single_clip(job_id: str, clip_id: str, req: Optional[TranscribeClipRequest] = None) -> dict:
+    """Re-run Whisper (local) or YouTube subtitle extraction (cloud) for a clip."""
+    if not HAS_LOCAL_MEDIA:
+        with _JOB_LOCK:
+            job = _JOBS.get(job_id)
+        source_url = (req.source_url if req and req.source_url else "") or (job.get("source_url", "") if job else "")
+        clip_d = next((c for c in (job.get("clips") or []) if c["clip_id"] == clip_id), None) if job else None
+        st = float(req.start if req and req.start is not None else (clip_d["start"] if clip_d else 0.0))
+        en = float(req.end if req and req.end is not None else (clip_d["end"] if clip_d else 15.0))
+        if not source_url:
+            if clip_d and clip_d.get("source_type") == "browser_demo":
+                return clip_d
+            raise HTTPException(
+                status_code=400,
+                detail="No source URL on server; browser Whisper will transcribe uploaded files client-side.",
+            )
+        meta = inspect_url_cloud(source_url)
+        words = meta.get("word_subs") or []
+        cues = [asdict(c) for c in build_caption_cues(words, st, en)]
+        if clip_d and job:
+            clip_d["captions"] = cues
+            _save_job(job)
+            return clip_d
+        return {"clip_id": clip_id, "captions": cues}
+
+    job = _get_job(job_id)
+    video = _dict_to_video(job["video"])
+    with _JOB_LOCK:
+        idx = _find_clip_idx(job, clip_id)
+        clip_d = dict(job["clips"][idx])
+
+    st = float(clip_d["start"])
+    en = float(clip_d["end"])
+    sr = 16000
+    audio = extract_audio_pcm(video.path, sample_rate=sr) if video.has_audio else []
+    s_idx = int(st * sr)
+    e_idx = min(len(audio), int(en * sr))
+    model_name = req.model_name if req else "tiny"
+    words = transcribe_audio_slice(audio[s_idx:e_idx], offset_sec=st, model_name=model_name, sr=sr)
+    cues = [asdict(c) for c in build_caption_cues(words, st, en)]
+
+    with _JOB_LOCK:
+        job["clips"][idx]["captions"] = cues
+        job["clips"][idx]["exported"] = False
+        _save_job(job)
+        return job["clips"][idx]
+
+
+@app.middleware("http")
+async def _no_cache_static(request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
